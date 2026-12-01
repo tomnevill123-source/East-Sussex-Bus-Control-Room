@@ -110,7 +110,7 @@ HTML = """<!DOCTYPE html>
     .brand-sub { font-size: 10px; font-weight: 600; color: #38bdf8; text-transform: uppercase; letter-spacing: 0.6px; }
     #toolbar input {
       background: #1e293b; border: 1px solid #334155; color: white;
-      padding: 6px 10px; border-radius: 6px; font-size: 12px; width: 155px; outline: none;
+      padding: 6px 10px; border-radius: 6px; font-size: 12px; width: 185px; outline: none;
     }
     #toolbar input::placeholder { color: #94a3b8; }
     #toolbar input:focus { border-color: #38bdf8; }
@@ -188,7 +188,7 @@ HTML = """<!DOCTYPE html>
 <div id="toolbar">
   <div class="brand-box" id="brandBox"></div>
   <div class="divider"></div>
-  <input type="text" id="routeFilter" placeholder="Filter route / fleet..." oninput="renderFilteredBuses()" />
+  <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
   <div class="divider"></div>
   <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
@@ -312,6 +312,26 @@ HTML = """<!DOCTYPE html>
     modal.style.display = (modal.style.display === "block") ? "none" : "block";
   }
 
+  function pickFirst(obj, keys) {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of keys) {
+      const val = obj[k];
+      if (val !== null && val !== undefined && String(val).trim() !== "") return val;
+    }
+    return null;
+  }
+
+  function extractTimetableMeta(bus) {
+    const operator = pickFirst(bus.operator, ["name", "code", "noc"]) || pickFirst(bus.service?.operator, ["name", "code", "noc"]) || pickFirst(bus, ["operator", "operator_name"]);
+    const blockRef = pickFirst(bus, ["block", "block_ref", "block_number", "duty", "duty_number", "working", "vehicle_block"]) || pickFirst(bus.journey, ["block", "block_ref", "block_number", "duty", "duty_number"]);
+    const journeyRef = pickFirst(bus, ["journey_ref", "vehicle_journey_ref", "trip_id", "journey_id", "ticket_machine_code"]) || pickFirst(bus.journey, ["id", "ref", "code", "vehicle_journey_ref", "start_time"]);
+    const origin = pickFirst(bus, ["origin", "origin_name"]) || pickFirst(bus.journey, ["origin", "origin_name"]);
+    const departureTime = pickFirst(bus, ["departure_time", "origin_aimed_departure_time", "aimed_departure_time"]) || pickFirst(bus.journey, ["departure_time", "start_time"]);
+    const updatedAt = pickFirst(bus, ["last_seen", "recorded_at", "timestamp", "time"]);
+    const speed = pickFirst(bus, ["speed", "velocity"]);
+    return { operator, blockRef, journeyRef, origin, departureTime, updatedAt, speed };
+  }
+
   function updateComplianceStats(stats) {
     const pill = document.getElementById("compliance-pill");
     const text = document.getElementById("comp-text");
@@ -374,11 +394,14 @@ HTML = """<!DOCTYPE html>
       const reg = String(bus.vehicle?.reg || "");
       const heading = bus.heading;
       const delaySecs = bus.delay;
+      const meta = extractTimetableMeta(bus);
 
       if (query) {
         const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
         const matchesFleet = fleet.toLowerCase().includes(query) || reg.toLowerCase().includes(query);
-        if (!matchesLine && !matchesFleet) return;
+        const matchesMeta = [meta.blockRef, meta.journeyRef, meta.operator, dest]
+          .some(v => v && String(v).toLowerCase().includes(query));
+        if (!matchesLine && !matchesFleet && !matchesMeta) return;
       }
 
       let cls = "status-unknown", txt = "Not in service / No timetable", label = line;
@@ -410,8 +433,21 @@ HTML = """<!DOCTYPE html>
         iconSize: [56, 24]
       });
 
+      const details = [
+        `<strong>Route ${line}</strong> → ${dest}`,
+        `<strong>Status:</strong> ${txt}`,
+        `<strong>Fleet / Reg:</strong> ${fleet}${reg && !fleet.includes(reg) ? " (" + reg + ")" : ""}`,
+        meta.operator ? `<strong>Operator:</strong> ${meta.operator}` : null,
+        meta.blockRef ? `<strong>Block / Duty Ref:</strong> ${meta.blockRef}` : `<strong>Block / Duty Ref:</strong> <em>Not in feed</em>`,
+        meta.journeyRef ? `<strong>Journey / Trip Ref:</strong> ${meta.journeyRef}` : null,
+        meta.origin ? `<strong>Origin:</strong> ${meta.origin}` : null,
+        meta.departureTime ? `<strong>Aimed Dep:</strong> ${meta.departureTime}` : null,
+        (heading !== null && heading !== undefined) ? `<strong>Heading:</strong> ${Math.round(heading)}°` : null,
+        meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null
+      ].filter(Boolean).join("<br>");
+
       L.marker([lat, lon], { icon })
-        .bindPopup(`<strong>Route ${line}</strong> → ${dest}<br><strong>Status:</strong> ${txt}<br><strong>Fleet / Reg:</strong> ${fleet}${reg && !fleet.includes(reg) ? " (" + reg + ")" : ""}`)
+        .bindPopup(details)
         .addTo(busLayer);
       shown++;
     });
