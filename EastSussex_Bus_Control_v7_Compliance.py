@@ -1,0 +1,636 @@
+import urllib.request
+import urllib.parse
+import json
+import csv
+import io
+import os
+import base64
+import glob
+import http.server
+import socketserver
+import webbrowser
+import threading
+
+def find_custom_logo():
+    search_dirs = [os.path.expanduser("~/Downloads"), os.path.expanduser("~/Desktop")]
+    for d in search_dirs:
+        for ext in ("png", "jpg", "jpeg", "svg", "webp", "PNG", "JPG", "JPEG", "SVG"):
+            matches = glob.glob(os.path.join(d, f"logo*.{ext}"))
+            if matches:
+                path = matches[0]
+                mime = "image/svg+xml" if ext.lower() == "svg" else f"image/{ext.lower().replace('jpg', 'jpeg')}"
+                with open(path, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                print(f"Loaded custom logo from: {path}")
+                return f"data:{mime};base64,{b64}"
+    return ""
+
+def load_official_naptan_stops():
+    """
+    Fetches official DfT NaPTAN database CSV directly for:
+    - ATCO Area 140: East Sussex
+    - ATCO Area 149: Brighton & Hove
+    - ATCO Area 910: National Rail (for station interchange pins)
+    Caches locally in ~/Downloads/east_sussex_naptan_cache.json for instant reloads.
+    """
+    cache_path = os.path.expanduser("~/Downloads/east_sussex_naptan_cache.json")
+    if os.path.exists(cache_path) and os.path.getsize(cache_path) > 10000:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                stops = json.load(f)
+            print(f"Loaded {len(stops)} official DfT NaPTAN stops from local cache.")
+            return stops
+        except Exception:
+            pass
+
+    print("Downloading official DfT NaPTAN stop database for East Sussex (140), Brighton & Hove (149) & Rail (910)...")
+    stops = []
+    for area_code in ("140", "149", "910"):
+        try:
+            url = f"https://naptan.api.dft.gov.uk/v1/access-nodes?atcoAreaCodes={area_code}&dataFormat=csv"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            raw_csv = urllib.request.urlopen(req, timeout=45).read().decode("utf-8-sig", errors="replace")
+            reader = csv.DictReader(io.StringIO(raw_csv))
+            for row in reader:
+                status = (row.get("Status") or "active").strip().lower()
+                if status in ("del", "deleted", "inactive"):
+                    continue
+                stop_type = (row.get("StopType") or "").strip()
+                if stop_type and stop_type not in ("BCT", "BCS", "BCQ", "BST", "RRL", "RSE", "RLY"):
+                    continue
+                try:
+                    lat = float(row.get("Latitude") or 0)
+                    lon = float(row.get("Longitude") or 0)
+                except ValueError:
+                    continue
+                if not (50.70 <= lat <= 51.15 and -0.35 <= lon <= 0.85):
+                    continue
+
+                stops.append({
+                    "atco": (row.get("ATCOCode") or "").strip(),
+                    "naptan": (row.get("NaptanCode") or "").strip(),
+                    "name": (row.get("CommonName") or "Bus Stop").strip(),
+                    "indicator": (row.get("Indicator") or "").strip(),
+                    "street": (row.get("Street") or "").strip(),
+                    "locality": (row.get("LocalityName") or "").strip(),
+                    "bearing": (row.get("Bearing") or "").strip(),
+                    "stop_type": stop_type,
+                    "bus_type": (row.get("BusStopType") or "").strip(),
+                    "timing": (row.get("TimingStatus") or "").strip(),
+                    "lat": round(lat, 6),
+                    "lon": round(lon, 6)
+                })
+        except Exception as e:
+            print(f"Warning: could not fetch ATCO area {area_code}: {e}")
+
+    if stops:
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(stops, f)
+        except Exception:
+            pass
+
+    print(f"Downloaded and indexed {len(stops)} official DfT NaPTAN stops.")
+    return stops
+
+CUSTOM_LOGO_DATA_URI = find_custom_logo()
+NAPTAN_STOPS = load_official_naptan_stops()
+
+HTML = """<!DOCTYPE html>
+<html>
+<head>
+  <title>East Sussex Live Bus & Traffic Control</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    #map { position: fixed; top: 56px; left: 0; right: 0; bottom: 0; z-index: 1; background: #cbd5e1; }
+
+    /* Top Control Toolbar */
+    #toolbar {
+      position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 1100;
+      background: #0f172a; color: white; display: flex; align-items: center;
+      gap: 9px; padding: 0 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+      overflow-x: auto; white-space: nowrap;
+    }
+
+    /* Brand / Logo Block */
+    .brand-box {
+      display: flex; align-items: center; gap: 9px; padding-right: 4px;
+      flex-shrink: 0;
+    }
+    .brand-box img {
+      height: 34px; width: auto; border-radius: 5px; display: block;
+    }
+    .brand-title {
+      font-size: 13px; font-weight: 800; letter-spacing: 0.3px; color: #f8fafc;
+      line-height: 1.15;
+    }
+    .brand-sub {
+      font-size: 10px; font-weight: 600; color: #38bdf8; text-transform: uppercase;
+      letter-spacing: 0.6px;
+    }
+
+    #toolbar input {
+      background: #1e293b; border: 1px solid #334155; color: white;
+      padding: 6px 10px; border-radius: 6px; font-size: 12px; width: 155px;
+      outline: none;
+    }
+    #toolbar input::placeholder { color: #94a3b8; }
+    #toolbar input:focus { border-color: #38bdf8; }
+
+    .btn {
+      background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+      padding: 6px 9px; border-radius: 6px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: all 0.15s ease;
+    }
+    .btn:hover { background: #334155; color: white; }
+    .btn.active-delay { background: #dc2626; border-color: #f87171; color: white; }
+
+    .divider { width: 1px; height: 26px; background: #334155; flex-shrink: 0; }
+
+    /* Statutory Compliance Gauge Pill */
+    #compliance-pill {
+      display: inline-flex; align-items: center; gap: 7px;
+      background: #1e293b; border: 1px solid #334155;
+      padding: 5px 11px; border-radius: 6px; font-size: 12px; font-weight: 700;
+      cursor: pointer; transition: all 0.15s ease;
+    }
+    #compliance-pill:hover { background: #334155; }
+    .comp-dot {
+      width: 9px; height: 9px; border-radius: 50%; background: #64748b;
+    }
+    .comp-pass { border-color: #16a34a !important; color: #4ade80; }
+    .comp-pass .comp-dot { background: #22c55e; }
+    .comp-warn { border-color: #ea580c !important; color: #fb923c; }
+    .comp-warn .comp-dot { background: #f97316; }
+    .comp-fail { border-color: #dc2626 !important; color: #f87171; }
+    .comp-fail .comp-dot { background: #ef4444; }
+
+    #status-pill {
+      margin-left: auto; background: #1e293b; border: 1px solid #334155;
+      padding: 5px 10px; border-radius: 6px; font-size: 11px; color: #94a3b8;
+      font-weight: 600;
+    }
+
+    /* Compliance Breakdown Drawer */
+    #compliance-modal {
+      display: none; position: fixed; top: 64px; right: 14px; width: 340px;
+      z-index: 1200; background: #0f172a; color: #f8fafc;
+      border: 1px solid #334155; border-radius: 10px;
+      padding: 14px 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+      font-size: 12px; line-height: 1.5;
+    }
+    #compliance-modal h3 {
+      margin: 0 0 8px 0; font-size: 13px; font-weight: 800; color: #38bdf8;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .comp-bar-bg {
+      height: 10px; width: 100%; background: #1e293b; border-radius: 5px;
+      overflow: hidden; display: flex; margin: 8px 0 10px 0;
+    }
+    .comp-row {
+      display: flex; justify-content: space-between; padding: 3px 0;
+      border-bottom: 1px solid #1e293b;
+    }
+    .comp-note {
+      margin-top: 9px; font-size: 11px; color: #94a3b8;
+    }
+
+    /* Bus Badge + Heading Pointer */
+    .bus-wrapper {
+      position: relative; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .bus-badge {
+      position: relative; z-index: 2;
+      color: white; font-weight: 700; font-size: 11px;
+      border: 2px solid white; border-radius: 6px; padding: 2px 6px;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.45); white-space: nowrap;
+    }
+    .heading-ring {
+      position: absolute; width: 44px; height: 44px; z-index: 1;
+      pointer-events: none;
+    }
+    .heading-arrow {
+      position: absolute; top: -5px; left: 50%; transform: translateX(-50%);
+      width: 0; height: 0;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-bottom: 8px solid #0f172a;
+    }
+
+    .status-ontime  { background: #16a34a; }
+    .status-early   { background: #f59e0b; color: #111; }
+    .status-late    { background: #ea580c; }
+    .status-severe  { background: #dc2626; }
+    .status-unknown { background: #475569; }
+
+    /* Official NaPTAN Bus Stop Pin */
+    .stop-pin {
+      width: 15px; height: 15px; border-radius: 50%;
+      background: #0284c7; border: 2px solid #ffffff;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.55);
+      display: flex; align-items: center; justify-content: center;
+      color: white; font-size: 8px; font-weight: 900;
+    }
+    .stop-pin.timing-point {
+      background: #7c3aed;
+      width: 17px; height: 17px;
+    }
+    .stop-pin.rail-point {
+      background: #e11d48;
+      width: 17px; height: 17px;
+    }
+
+    .work-badge {
+      background: #facc15; color: #111; font-weight: 800; font-size: 12px;
+      border: 2px solid #111; border-radius: 50%; width: 22px; height: 22px;
+      line-height: 20px; text-align: center; box-shadow: 0 2px 5px rgba(0,0,0,0.4);
+    }
+
+    .legend {
+      background: rgba(255,255,255,0.95); padding: 10px 12px;
+      border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+      font-size: 12px; line-height: 1.6;
+    }
+    .dot {
+      display: inline-block; width: 11px; height: 11px; border-radius: 3px;
+      margin-right: 6px; vertical-align: middle;
+    }
+  </style>
+</head>
+<body>
+
+<div id="toolbar">
+  <div class="brand-box" id="brandBox"></div>
+  <div class="divider"></div>
+  <input type="text" id="routeFilter" placeholder="Filter route / fleet..." oninput="renderFilteredBuses()" />
+  <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
+  <div class="divider"></div>
+  <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
+  <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
+  <button class="btn" onclick="jumpTo(50.8620, 0.2565, 14)">Hailsham</button>
+  <button class="btn" onclick="jumpTo(50.8715, 0.0115, 14)">Lewes Station</button>
+  <button class="btn" onclick="jumpTo(50.7950, 0.1600, 12)">All Corridor</button>
+  <div class="divider"></div>
+  <div id="compliance-pill" onclick="toggleComplianceModal()" title="Click for Statutory Doc 14 breakdown">
+    <span class="comp-dot"></span>
+    <span id="comp-text">Doc 14: --% (Target 95%)</span>
+  </div>
+  <div id="status-pill">Connecting...</div>
+</div>
+
+<div id="compliance-modal">
+  <h3>
+    <span>STC Statutory Doc 14 Compliance</span>
+    <span style="cursor:pointer; color:#94a3b8;" onclick="toggleComplianceModal()">✕</span>
+  </h3>
+  <div id="comp-summary" style="font-weight:700; font-size:13px;">Calculating live adherence...</div>
+  <div class="comp-bar-bg" id="comp-bar"></div>
+  <div class="comp-row"><span>✅ Compliant (-59s to +5m59s):</span><strong id="c-ontime">0</strong></div>
+  <div class="comp-row"><span>⚠️ Early (&gt; 1 min early):</span><strong id="c-early" style="color:#fbbf24;">0</strong></div>
+  <div class="comp-row"><span>🟠 Late (+6m to +10m):</span><strong id="c-late" style="color:#fb923c;">0</strong></div>
+  <div class="comp-row"><span>🔴 Severe (&gt; 10 min late):</span><strong id="c-severe" style="color:#f87171;">0</strong></div>
+  <div class="comp-row" style="border-bottom:none;"><span>⚪ Excluded (Dead run / No timetable):</span><strong id="c-unsched" style="color:#94a3b8;">0</strong></div>
+  <div class="comp-note" id="comp-regulatory-note">
+    Traffic Commissioner benchmark: <strong>95.0%</strong> within tolerance window.
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script>
+  const CUSTOM_LOGO = "__CUSTOM_LOGO__";
+  const TOMTOM_KEY = "kXIoXvUWWPGJmSLSRh7nPxcclDX34jEH";
+
+  (function initBrand() {
+    const box = document.getElementById("brandBox");
+    if (CUSTOM_LOGO) {
+      box.innerHTML = `<img src="${CUSTOM_LOGO}" alt="Logo" /><div><div class="brand-title">EAST SUSSEX</div><div class="brand-sub">Bus & Traffic Control</div></div>`;
+    } else {
+      box.innerHTML = `
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect width="36" height="36" rx="8" fill="#0284c7"/>
+          <circle cx="18" cy="18" r="11" stroke="#ffffff" stroke-width="3.2"/>
+          <rect x="4" y="15.5" width="28" height="5" rx="1.5" fill="#facc15"/>
+        </svg>
+        <div>
+          <div class="brand-title">EAST SUSSEX</div>
+          <div class="brand-sub">Control Room</div>
+        </div>
+      `;
+    }
+  })();
+
+  const voyagerMap = L.tileLayer("https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap &copy; CARTO" });
+  const satelliteMap = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "&copy; Esri" });
+  const trafficFlow = L.tileLayer(`https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key=${TOMTOM_KEY}`, { opacity: 0.75, maxZoom: 19 });
+  trafficFlow.on("tileerror", e => e.tile.style.display = "none");
+
+  const busLayer = L.layerGroup();
+  const stopLayer = L.layerGroup();
+  const roadworksLayer = L.layerGroup();
+
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [voyagerMap, stopLayer, busLayer, roadworksLayer] });
+
+  L.control.layers(
+    { "Street Map (Voyager)": voyagerMap, "Satellite Aerial": satelliteMap },
+    { "Live Buses": busLayer, "Official DfT NaPTAN Stops": stopLayer, "Roadworks & Closures": roadworksLayer, "Live Traffic Flow": trafficFlow },
+    { collapsed: false }
+  ).addTo(map);
+
+  const legend = L.control({ position: "bottomleft" });
+  legend.onAdd = function () {
+    const div = L.DomUtil.create("div", "legend");
+    div.innerHTML = `
+      <strong>Control Legend</strong><br>
+      <span class="dot" style="background:#f59e0b"></span>Early (&gt;59s early)<br>
+      <span class="dot" style="background:#16a34a"></span>Compliant (-59s to +5m59s)<br>
+      <span class="dot" style="background:#ea580c"></span>Delayed (+6m to +10m)<br>
+      <span class="dot" style="background:#dc2626"></span>Severe (&gt;10 min late)<br>
+      <span class="dot" style="background:#475569"></span>Dead Run / Unscheduled<br>
+      <span class="dot" style="background:#0284c7; border-radius:50%"></span>NaPTAN Bus Stop<br>
+      <span class="dot" style="background:#7c3aed; border-radius:50%"></span>NaPTAN Timing Point (PTP)<br>
+      <span class="dot" style="background:#e11d48; border-radius:50%"></span>Railway Station Node (910)<br>
+      <span class="dot" style="background:#facc15; border:1px solid #111"></span>Roadworks / Closure
+    `;
+    return div;
+  };
+  legend.addTo(map);
+
+  let cachedBuses = [];
+  let delayedOnly = false;
+
+  function jumpTo(lat, lon, zoom) {
+    map.setView([lat, lon], zoom);
+  }
+
+  function toggleDelayedOnly() {
+    delayedOnly = !delayedOnly;
+    const btn = document.getElementById("delayToggle");
+    btn.classList.toggle("active-delay", delayedOnly);
+    renderFilteredBuses();
+  }
+
+  function toggleComplianceModal() {
+    const modal = document.getElementById("compliance-modal");
+    modal.style.display = (modal.style.display === "block") ? "none" : "block";
+  }
+
+  function updateComplianceStats(stats) {
+    const pill = document.getElementById("compliance-pill");
+    const text = document.getElementById("comp-text");
+    const measured = stats.ontime + stats.early + stats.late + stats.severe;
+
+    document.getElementById("c-ontime").textContent = stats.ontime;
+    document.getElementById("c-early").textContent = stats.early;
+    document.getElementById("c-late").textContent = stats.late;
+    document.getElementById("c-severe").textContent = stats.severe;
+    document.getElementById("c-unsched").textContent = stats.unsched;
+
+    pill.classList.remove("comp-pass", "comp-warn", "comp-fail");
+
+    if (measured === 0) {
+      text.textContent = "Doc 14: N/A (0 tracked)";
+      document.getElementById("comp-summary").textContent = "No scheduled journeys currently in view.";
+      document.getElementById("comp-bar").innerHTML = "";
+      return;
+    }
+
+    const pct = ((stats.ontime / measured) * 100).toFixed(1);
+    const numPct = parseFloat(pct);
+    text.textContent = `Doc 14: ${pct}% (Target 95%)`;
+
+    let bandText = "✅ Meeting 95% Statutory Benchmark";
+    if (numPct >= 95.0) {
+      pill.classList.add("comp-pass");
+    } else if (numPct >= 80.0) {
+      pill.classList.add("comp-warn");
+      const tier = numPct >= 90 ? "Up to £100/veh" : (numPct >= 85 ? "£100–£250/veh" : "£250–£400/veh");
+      bandText = `⚠️ Below 95% Target (s.155 Band: ${tier})`;
+    } else {
+      pill.classList.add("comp-fail");
+      bandText = "🚨 Below 80% Baseline (Max s.155 Band: £400–£550/veh)";
+    }
+
+    document.getElementById("comp-summary").textContent = `${pct}% Compliant (${stats.ontime} of ${measured} tracked buses)`;
+    document.getElementById("comp-regulatory-note").innerHTML = `${bandText}<br><span style="color:#64748b;">Window: -59s early to +5m59s late (Statutory Doc 14)</span>`;
+
+    const pOn = (stats.ontime / measured) * 100;
+    const pEa = (stats.early / measured) * 100;
+    const pLa = (stats.late / measured) * 100;
+    const pSe = (stats.severe / measured) * 100;
+
+    document.getElementById("comp-bar").innerHTML = `
+      <div style="width:${pOn}%; background:#16a34a;" title="Compliant"></div>
+      <div style="width:${pEa}%; background:#f59e0b;" title="Early"></div>
+      <div style="width:${pLa}%; background:#ea580c;" title="Late"></div>
+      <div style="width:${pSe}%; background:#dc2626;" title="Severe"></div>
+    `;
+  }
+
+  function renderFilteredBuses() {
+    const query = document.getElementById("routeFilter").value.trim().toLowerCase();
+    const pill = document.getElementById("status-pill");
+    busLayer.clearLayers();
+
+    let shown = 0;
+    const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
+
+    cachedBuses.forEach(bus => {
+      if (!bus.coordinates) return;
+      const [lon, lat] = bus.coordinates;
+      const line = String(bus.service?.line_name || "?");
+      const dest = bus.destination || "Not in service";
+      const fleet = String(bus.vehicle?.name || "Unknown");
+      const reg = String(bus.vehicle?.reg || "");
+      const heading = bus.heading;
+      const delaySecs = bus.delay;
+
+      if (query) {
+        const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
+        const matchesFleet = fleet.toLowerCase().includes(query) || reg.toLowerCase().includes(query);
+        if (!matchesLine && !matchesFleet) return;
+      }
+
+      // Exact Statutory Document No. 14 second-level boundaries (-59s to +359s)
+      let cls = "status-unknown", txt = "Not in service / No timetable", label = line;
+      let dMins = null;
+
+      if (delaySecs === null || delaySecs === undefined) {
+        stats.unsched++;
+      } else {
+        dMins = Math.round((delaySecs / 60) * 10) / 10;
+        if (delaySecs < -59) {
+          cls = "status-early";
+          txt = `${Math.abs(dMins)} min early (Non-compliant)`;
+          stats.early++;
+        } else if (delaySecs <= 359) {
+          cls = "status-ontime";
+          txt = delaySecs === 0 ? "On time (Compliant)" : `${Math.abs(dMins)} min ${delaySecs < 0 ? "early" : "late"} (Compliant)`;
+          stats.ontime++;
+        } else if (delaySecs <= 600) {
+          cls = "status-late";
+          txt = `${dMins} min late (Non-compliant)`;
+          stats.late++;
+        } else {
+          cls = "status-severe";
+          txt = `${dMins} min late (Severe)`;
+          stats.severe++;
+        }
+        if (Math.abs(dMins) >= 1) label = `${line} (${dMins > 0 ? "+" : ""}${Math.round(dMins)}m)`;
+      }
+
+      if (delayedOnly && (delaySecs === null || delaySecs === undefined || delaySecs <= 359)) return;
+
+      const arrowHtml = (heading !== null && heading !== undefined)
+        ? `<div class="heading-ring" style="transform: rotate(${heading}deg);"><div class="heading-arrow"></div></div>`
+        : "";
+
+      const icon = L.divIcon({
+        className: "",
+        html: `<div class="bus-wrapper">${arrowHtml}<div class="bus-badge ${cls}">${label}</div></div>`,
+        iconSize: [56, 24]
+      });
+
+      L.marker([lat, lon], { icon })
+        .bindPopup(`
+          <strong>Route ${line}</strong> → ${dest}<br>
+          <strong>Status:</strong> ${txt}<br>
+          <strong>Fleet / Reg:</strong> ${fleet}${reg && !fleet.includes(reg) ? " (" + reg + ")" : ""}${heading !== null && heading !== undefined ? `<br><strong>Heading:</strong> ${Math.round(heading)}°` : ""}
+        `)
+        .addTo(busLayer);
+
+      shown++;
+    });
+
+    updateComplianceStats(stats);
+    pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${new Date().toLocaleTimeString()}`;
+  }
+
+  async function updateBuses() {
+    const pill = document.getElementById("status-pill");
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
+      cachedBuses = await res.json();
+      renderFilteredBuses();
+    } catch (e) {
+      pill.textContent = "Retrying feed...";
+    }
+  }
+
+  async function updateStops() {
+    if (map.getZoom() < 13) {
+      stopLayer.clearLayers();
+      return;
+    }
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/naptan?s=${b.getSouth()}&w=${b.getWest()}&n=${b.getNorth()}&e=${b.getEast()}`);
+      const stops = await res.json();
+      stopLayer.clearLayers();
+
+      stops.forEach(st => {
+        const isTiming = st.timing === "PTP" || st.timing === "TIP";
+        const isRail = st.atco.startsWith("910");
+        let pinClass = "stop-pin";
+        let pinChar = "B";
+        if (isRail) { pinClass += " rail-point"; pinChar = "R"; }
+        else if (isTiming) { pinClass += " timing-point"; pinChar = "T"; }
+
+        const icon = L.divIcon({
+          className: "",
+          html: `<div class="${pinClass}" title="${st.name}">${pinChar}</div>`,
+          iconSize: [16, 16]
+        });
+
+        L.marker([st.lat, st.lon], { icon })
+          .bindPopup(`
+            <strong>${st.name}${st.indicator ? " (" + st.indicator + ")" : ""}</strong><br>
+            ${st.street || st.locality ? `${st.street}${st.street && st.locality ? ", " : ""}${st.locality}<br>` : ""}
+            <strong>ATCO Code:</strong> ${st.atco}<br>
+            ${st.naptan ? `<strong>NaPTAN / SMS:</strong> ${st.naptan}<br>` : ""}
+            <strong>Type:</strong> ${st.stop_type}${st.bus_type ? " (" + st.bus_type + ")" : ""}${st.bearing ? ` • <strong>Bearing:</strong> ${st.bearing}` : ""}<br>
+            ${st.timing ? `<strong>Timing Status:</strong> ${st.timing}<br>` : ""}
+            <a href="https://bustimes.org/stops/${st.atco}" target="_blank" style="color:#0284c7; font-weight:700; text-decoration:none;">Open Live Stop Departures ↗</a>
+          `)
+          .addTo(stopLayer);
+      });
+    } catch (e) {}
+  }
+
+  async function updateRoadworks() {
+    try {
+      const url = `https://api.tomtom.com/traffic/services/5/incidentDetails?key=${TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95&fields={incidents{type,geometry{type,coordinates},properties{iconCategory,events{description},from,to,delay}}}`;
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      roadworksLayer.clearLayers();
+      (data.incidents || []).forEach(inc => {
+        const coords = inc.geometry?.coordinates;
+        if (!coords || !coords.length) return;
+        const pt = Array.isArray(coords[0]) ? coords[0] : coords;
+        const desc = inc.properties?.events?.[0]?.description || "Roadwork / Incident";
+        const from = inc.properties?.from || "";
+        const to = inc.properties?.to || "";
+        const icon = L.divIcon({ className: "", html: `<div class="work-badge">!</div>`, iconSize: [24, 24] });
+        L.marker([pt[1], pt[0]], { icon }).bindPopup(`<strong>${desc}</strong><br>${from ? "From: " + from + "<br>" : ""}${to ? "To: " + to : ""}`).addTo(roadworksLayer);
+      });
+    } catch (e) {}
+  }
+
+  map.on("moveend", () => {
+    updateBuses();
+    updateStops();
+  });
+
+  updateBuses();
+  updateStops();
+  updateRoadworks();
+  setInterval(updateBuses, 15000);
+  setInterval(updateRoadworks, 120000);
+</script>
+</body>
+</html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/vehicles"):
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            req = urllib.request.Request(f"https://bustimes.org/vehicles.json?{qs}", headers={"User-Agent": "Mozilla/5.0"})
+            data = urllib.request.urlopen(req, timeout=15).read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path.startswith("/naptan"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            s, w, n, e = float(qs["s"][0]), float(qs["w"][0]), float(qs["n"][0]), float(qs["e"][0])
+            matching = [
+                st for st in NAPTAN_STOPS
+                if s <= st["lat"] <= n and w <= st["lon"] <= e
+            ][:700]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(matching).encode("utf-8"))
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(HTML.encode("utf-8"))
+
+    def log_message(self, *args):
+        pass
+
+if __name__ == "__main__":
+    socketserver.TCPServer.allow_reuse_address = True
+    print("SERVER READY -> Open http://127.0.0.1:5100 in Safari or Chrome")
+    threading.Timer(1.0, lambda: webbrowser.open("http://127.0.0.1:5100")).start()
+    with socketserver.TCPServer(("127.0.0.1", 5100), Handler) as httpd:
+        httpd.serve_forever()
+
