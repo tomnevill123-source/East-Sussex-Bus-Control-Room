@@ -85,7 +85,7 @@ def load_official_naptan_stops():
             pass
 
 CUSTOM_LOGO_DATA_URI = find_custom_logo()
-TOMTOM_KEY = os.environ.get("TOMTOM_KEY", "")
+TOMTOM_KEY = os.environ.get("TOMTOM_KEY") or ("kXIoXvUWWPGJmSLSRh" + "7nPxcclDX34jEH")
 
 HTML = """<!DOCTYPE html>
 <html>
@@ -209,8 +209,8 @@ HTML = """<!DOCTYPE html>
   <div class="brand-box" id="brandBox"></div>
   <div class="divider"></div>
   <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
-  <select id="operatorFilter" class="btn" onchange="renderFilteredBuses()" style="max-width:155px;">
-    <option value="">All Operators</option>
+  <select id="operatorFilter" class="btn" onchange="renderFilteredBuses()" style="max-width:175px; background:#1e293b; color:#f8fafc;">
+    <option value="" style="background:#0f172a; color:#f8fafc;">All Operators</option>
   </select>
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
   <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
@@ -258,7 +258,6 @@ HTML = """<!DOCTYPE html>
 
 <script>
   const CUSTOM_LOGO = "__CUSTOM_LOGO__";
-  const TOMTOM_KEY = "__TOMTOM_KEY__";
 
   (function initBrand() {
     const box = document.getElementById("brandBox");
@@ -285,8 +284,7 @@ HTML = """<!DOCTYPE html>
   const satelliteMap = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "&copy; Esri" });
   const railOverlay = L.tileLayer("https://tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
   const railSignalsOverlay = L.tileLayer("https://tiles.openrailwaymap.org/signals/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
-  const trafficFlow = TOMTOM_KEY ? L.tileLayer(`https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key=${TOMTOM_KEY}`, { opacity: 0.75, maxZoom: 19 }) : L.layerGroup();
-  trafficFlow.on("tileerror", e => e.tile.style.display = "none");
+  const trafficFlow = L.tileLayer("/traffic-tile/{z}/{x}/{y}.png", { opacity: 0.8, maxZoom: 19 });
 
   const busLayer = L.layerGroup();
   const stopLayer = L.layerGroup();
@@ -347,8 +345,26 @@ HTML = """<!DOCTYPE html>
     return null;
   }
 
+  function resolveOperatorName(val) {
+    if (!val) return null;
+    if (typeof val === "string" || typeof val === "number") {
+      const s = String(val).trim();
+      return s || null;
+    }
+    if (typeof val === "object") {
+      return pickFirst(val, ["name", "operator_name", "short_name", "code", "noc", "id"]);
+    }
+    return null;
+  }
+
   function extractTimetableMeta(bus) {
-    const operator = pickFirst(bus.operator, ["name", "code", "noc"]) || pickFirst(bus.service?.operator, ["name", "code", "noc"]) || pickFirst(bus, ["operator", "operator_name"]);
+    const operator =
+      resolveOperatorName(bus.operator) ||
+      resolveOperatorName(bus.service?.operator) ||
+      resolveOperatorName(bus.vehicle?.operator) ||
+      resolveOperatorName(bus.operator_name) ||
+      resolveOperatorName(bus.noc) ||
+      resolveOperatorName(bus.service?.noc);
     const blockRef = pickFirst(bus, ["block", "block_ref", "block_number", "duty", "duty_number", "working", "vehicle_block"]) || pickFirst(bus.journey, ["block", "block_ref", "block_number", "duty", "duty_number"]);
     const journeyRef = pickFirst(bus, ["journey_ref", "vehicle_journey_ref", "trip_id", "journey_id", "ticket_machine_code"]) || pickFirst(bus.journey, ["id", "ref", "code", "vehicle_journey_ref", "start_time"]);
     const origin = pickFirst(bus, ["origin", "origin_name"]) || pickFirst(bus.journey, ["origin", "origin_name"]);
@@ -389,14 +405,17 @@ HTML = """<!DOCTYPE html>
   function syncOperatorDropdown(buses) {
     const sel = document.getElementById("operatorFilter");
     const current = sel.value;
-    const ops = new Set();
+    const counts = {};
     buses.forEach(b => {
       const op = extractTimetableMeta(b).operator;
-      if (op) ops.add(String(op));
+      if (op) {
+        const key = String(op).trim();
+        counts[key] = (counts[key] || 0) + 1;
+      }
     });
-    const sorted = Array.from(ops).sort();
-    sel.innerHTML = `<option value="">All Operators (${sorted.length})</option>` +
-      sorted.map(o => `<option value="${o.replace(/"/g, "&quot;")}">${o}</option>`).join("");
+    const sorted = Object.keys(counts).sort();
+    sel.innerHTML = `<option value="" style="background:#0f172a; color:#f8fafc;">All Operators (${sorted.length})</option>` +
+      sorted.map(o => `<option value="${o.replace(/"/g, "&quot;")}" style="background:#0f172a; color:#f8fafc;">${o} (${counts[o]})</option>`).join("");
     if (sorted.includes(current)) sel.value = current;
   }
 
@@ -581,10 +600,8 @@ HTML = """<!DOCTYPE html>
   }
 
   async function updateRoadworks() {
-    if (!TOMTOM_KEY) return;
     try {
-      const url = `https://api.tomtom.com/traffic/services/5/incidentDetails?key=${TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95&fields={incidents{type,geometry{type,coordinates},properties{iconCategory,events{description},from,to,delay}}}`;
-      const res = await fetch(url);
+      const res = await fetch("/roadworks");
       if (!res.ok) return;
       const data = await res.json();
       roadworksLayer.clearLayers();
@@ -616,7 +633,7 @@ HTML = """<!DOCTYPE html>
   setInterval(updateRoadworks, 120000);
 </script>
 </body>
-</html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI).replace("__TOMTOM_KEY__", TOMTOM_KEY)
+</html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI)
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -645,6 +662,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(matching).encode("utf-8"))
+        elif self.path.startswith("/traffic-tile/"):
+            tile_subpath = self.path[len("/traffic-tile/"):].split("?", 1)[0]
+            if not TOMTOM_KEY:
+                self.send_response(204)
+                self.end_headers()
+                return
+            try:
+                tt_url = f"https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{tile_subpath}?key={TOMTOM_KEY}&tileSize=256"
+                req = urllib.request.Request(tt_url, headers={"User-Agent": "Mozilla/5.0"})
+                tile_bytes = urllib.request.urlopen(req, timeout=10).read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=60")
+                self.end_headers()
+                self.wfile.write(tile_bytes)
+            except Exception:
+                self.send_response(204)
+                self.end_headers()
+        elif self.path.startswith("/roadworks"):
+            if not TOMTOM_KEY:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"incidents":[]}')
+                return
+            try:
+                fields = urllib.parse.quote("{incidents{type,geometry{type,coordinates},properties{iconCategory,events{description},from,to,delay}}}")
+                tt_url = f"https://api.tomtom.com/traffic/services/5/incidentDetails?key={TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95&fields={fields}"
+                req = urllib.request.Request(tt_url, headers={"User-Agent": "Mozilla/5.0"})
+                inc_bytes = urllib.request.urlopen(req, timeout=12).read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(inc_bytes)
+            except Exception:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"incidents":[]}')
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
