@@ -1,4 +1,93 @@
-<!DOCTYPE html>
+import urllib.request
+import urllib.parse
+import json
+import csv
+import io
+import os
+import base64
+import glob
+import threading
+import http.server
+import socketserver
+
+NAPTAN_STOPS = []
+
+def find_custom_logo():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for ext in ("png", "jpg", "jpeg", "svg", "webp", "PNG", "JPG", "JPEG", "SVG"):
+        matches = glob.glob(os.path.join(base_dir, f"logo*.{ext}"))
+        if matches:
+            path = matches[0]
+            mime = "image/svg+xml" if ext.lower() == "svg" else f"image/{ext.lower().replace('jpg', 'jpeg')}"
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+    return ""
+
+def load_official_naptan_stops():
+    global NAPTAN_STOPS
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(base_dir, "east_sussex_naptan_cache.json"), "/tmp/east_sussex_naptan_cache.json"):
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    NAPTAN_STOPS = json.load(f)
+                print(f"Loaded {len(NAPTAN_STOPS)} stops from cache.", flush=True)
+                return
+            except Exception:
+                pass
+
+    print("Downloading DfT NaPTAN stops in background...", flush=True)
+    stops = []
+    for area_code in ("140", "149", "910"):
+        try:
+            url = f"https://naptan.api.dft.gov.uk/v1/access-nodes?atcoAreaCodes={area_code}&dataFormat=csv"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            raw_csv = urllib.request.urlopen(req, timeout=45).read().decode("utf-8-sig", errors="replace")
+            reader = csv.DictReader(io.StringIO(raw_csv))
+            for row in reader:
+                if (row.get("Status") or "active").strip().lower() in ("del", "deleted", "inactive"):
+                    continue
+                stop_type = (row.get("StopType") or "").strip()
+                if stop_type and stop_type not in ("BCT", "BCS", "BCQ", "BST", "RRL", "RSE", "RLY"):
+                    continue
+                try:
+                    lat = float(row.get("Latitude") or 0)
+                    lon = float(row.get("Longitude") or 0)
+                except ValueError:
+                    continue
+                if not (50.70 <= lat <= 51.15 and -0.35 <= lon <= 0.85):
+                    continue
+                stops.append({
+                    "atco": (row.get("ATCOCode") or "").strip(),
+                    "naptan": (row.get("NaptanCode") or "").strip(),
+                    "name": (row.get("CommonName") or "Bus Stop").strip(),
+                    "indicator": (row.get("Indicator") or "").strip(),
+                    "street": (row.get("Street") or "").strip(),
+                    "locality": (row.get("LocalityName") or "").strip(),
+                    "bearing": (row.get("Bearing") or "").strip(),
+                    "stop_type": stop_type,
+                    "bus_type": (row.get("BusStopType") or "").strip(),
+                    "timing": (row.get("TimingStatus") or "").strip(),
+                    "lat": round(lat, 6),
+                    "lon": round(lon, 6)
+                })
+        except Exception as e:
+            print(f"Warning ATCO {area_code}: {e}", flush=True)
+
+    NAPTAN_STOPS = stops
+    print(f"Background NaPTAN ready: {len(NAPTAN_STOPS)} stops.", flush=True)
+    if stops:
+        try:
+            with open("/tmp/east_sussex_naptan_cache.json", "w", encoding="utf-8") as f:
+                json.dump(stops, f)
+        except Exception:
+            pass
+
+CUSTOM_LOGO_DATA_URI = find_custom_logo()
+TOMTOM_KEY = os.environ.get("TOMTOM_KEY", "")
+
+HTML = """<!DOCTYPE html>
 <html>
 <head>
   <title>East Sussex Live Bus & Traffic Control</title>
@@ -22,7 +111,7 @@
     .brand-sub { font-size: 10px; font-weight: 600; color: #38bdf8; text-transform: uppercase; letter-spacing: 0.6px; }
     #toolbar input {
       background: #1e293b; border: 1px solid #334155; color: white;
-      padding: 6px 10px; border-radius: 6px; font-size: 12px; width: 185px; outline: none;
+      padding: 6px 10px; border-radius: 6px; font-size: 12px; width: 155px; outline: none;
     }
     #toolbar input::placeholder { color: #94a3b8; }
     #toolbar input:focus { border-color: #38bdf8; }
@@ -138,7 +227,7 @@
 
 <script>
   const CUSTOM_LOGO = "__CUSTOM_LOGO__";
-  const TOMTOM_KEY = "kXIoXvUWWPGJmSLSRh7nPxcclDX34jEH";
+  const TOMTOM_KEY = "__TOMTOM_KEY__";
 
   (function initBrand() {
     const box = document.getElementById("brandBox");
@@ -163,4 +252,310 @@
   const voyagerMap = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
   const positronLight = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
   const darkMatter = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
-  const satelliteMap = L.tileLayer("
+  const satelliteMap = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "&copy; Esri" });
+  const railOverlay = L.tileLayer("https://{s}.tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", { subdomains: "abc", maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
+  const trafficFlow = TOMTOM_KEY ? L.tileLayer(`https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key=${TOMTOM_KEY}`, { opacity: 0.75, maxZoom: 19 }) : L.layerGroup();
+  trafficFlow.on("tileerror", e => e.tile.style.display = "none");
+
+  const busLayer = L.layerGroup();
+  const stopLayer = L.layerGroup();
+  const roadworksLayer = L.layerGroup();
+
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, stopLayer, busLayer, roadworksLayer] });
+
+  L.control.layers(
+    {
+      "UK Street Map (OSM)": osmStandard,
+      "Clean Voyager": voyagerMap,
+      "Light Control Room": positronLight,
+      "Night / Dark Mode": darkMatter,
+      "Satellite Aerial": satelliteMap
+    },
+    {
+      "Live Buses": busLayer,
+      "Official DfT NaPTAN Stops": stopLayer,
+      "Roadworks & Closures": roadworksLayer,
+      "Railway Lines (OpenRailwayMap)": railOverlay,
+      "Live Traffic Flow": trafficFlow
+    },
+    { collapsed: true }
+  ).addTo(map);
+
+  const legend = L.control({ position: "bottomleft" });
+  legend.onAdd = function () {
+    const div = L.DomUtil.create("div", "legend");
+    div.innerHTML = `
+      <strong>Control Legend</strong><br>
+      <span class="dot" style="background:#f59e0b"></span>Early (&gt;59s early)<br>
+      <span class="dot" style="background:#16a34a"></span>Compliant (-59s to +5m59s)<br>
+      <span class="dot" style="background:#ea580c"></span>Delayed (+6m to +10m)<br>
+      <span class="dot" style="background:#dc2626"></span>Severe (&gt;10 min late)<br>
+      <span class="dot" style="background:#475569"></span>Dead Run / Unscheduled<br>
+      <span class="dot" style="background:#0284c7; border-radius:50%"></span>NaPTAN Bus Stop<br>
+      <span class="dot" style="background:#7c3aed; border-radius:50%"></span>NaPTAN Timing Point (PTP)<br>
+      <span class="dot" style="background:#e11d48; border-radius:50%"></span>Railway Station Node (910)<br>
+      <span class="dot" style="background:#facc15; border:1px solid #111"></span>Roadworks / Closure
+    `;
+    return div;
+  };
+  legend.addTo(map);
+
+  let cachedBuses = [];
+  let delayedOnly = false;
+
+  function jumpTo(lat, lon, zoom) { map.setView([lat, lon], zoom); }
+
+  function pickFirst(obj, keys) {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of keys) {
+      const val = obj[k];
+      if (val !== null && val !== undefined && String(val).trim() !== "") return val;
+    }
+    return null;
+  }
+
+  function extractTimetableMeta(bus) {
+    const operator = pickFirst(bus.operator, ["name", "code", "noc"]) || pickFirst(bus.service?.operator, ["name", "code", "noc"]) || pickFirst(bus, ["operator", "operator_name"]);
+    const blockRef = pickFirst(bus, ["block", "block_ref", "block_number", "duty", "duty_number", "working", "vehicle_block"]) || pickFirst(bus.journey, ["block", "block_ref", "block_number", "duty", "duty_number"]);
+    const journeyRef = pickFirst(bus, ["journey_ref", "vehicle_journey_ref", "trip_id", "journey_id", "ticket_machine_code"]) || pickFirst(bus.journey, ["id", "ref", "code", "vehicle_journey_ref", "start_time"]);
+    const origin = pickFirst(bus, ["origin", "origin_name"]) || pickFirst(bus.journey, ["origin", "origin_name"]);
+    const departureTime = pickFirst(bus, ["departure_time", "origin_aimed_departure_time", "aimed_departure_time"]) || pickFirst(bus.journey, ["departure_time", "start_time"]);
+    const updatedAt = pickFirst(bus, ["last_seen", "recorded_at", "timestamp", "time"]);
+    return { operator, blockRef, journeyRef, origin, departureTime, updatedAt };
+  }
+  function toggleDelayedOnly() {
+    delayedOnly = !delayedOnly;
+    document.getElementById("delayToggle").classList.toggle("active-delay", delayedOnly);
+    renderFilteredBuses();
+  }
+  function toggleComplianceModal() {
+    const modal = document.getElementById("compliance-modal");
+    modal.style.display = (modal.style.display === "block") ? "none" : "block";
+  }
+
+  function updateComplianceStats(stats) {
+    const pill = document.getElementById("compliance-pill");
+    const text = document.getElementById("comp-text");
+    const measured = stats.ontime + stats.early + stats.late + stats.severe;
+
+    document.getElementById("c-ontime").textContent = stats.ontime;
+    document.getElementById("c-early").textContent = stats.early;
+    document.getElementById("c-late").textContent = stats.late;
+    document.getElementById("c-severe").textContent = stats.severe;
+    document.getElementById("c-unsched").textContent = stats.unsched;
+    pill.classList.remove("comp-pass", "comp-warn", "comp-fail");
+
+    if (measured === 0) {
+      text.textContent = "Doc 14: N/A (0 tracked)";
+      document.getElementById("comp-summary").textContent = "No scheduled journeys currently in view.";
+      document.getElementById("comp-bar").innerHTML = "";
+      return;
+    }
+
+    const pct = ((stats.ontime / measured) * 100).toFixed(1);
+    const numPct = parseFloat(pct);
+    text.textContent = `Doc 14: ${pct}% (Target 95%)`;
+
+    let bandText = "✅ Meeting 95% Statutory Benchmark";
+    if (numPct >= 95.0) pill.classList.add("comp-pass");
+    else if (numPct >= 80.0) {
+      pill.classList.add("comp-warn");
+      const tier = numPct >= 90 ? "Up to £100/veh" : (numPct >= 85 ? "£100–£250/veh" : "£250–£400/veh");
+      bandText = `⚠️ Below 95% Target (s.155 Band: ${tier})`;
+    } else {
+      pill.classList.add("comp-fail");
+      bandText = "🚨 Below 80% Baseline (Max s.155 Band: £400–£550/veh)";
+    }
+
+    document.getElementById("comp-summary").textContent = `${pct}% Compliant (${stats.ontime} of ${measured} tracked buses)`;
+    document.getElementById("comp-regulatory-note").innerHTML = `${bandText}<br><span style="color:#64748b;">Window: -59s early to +5m59s late (Statutory Doc 14)</span>`;
+
+    document.getElementById("comp-bar").innerHTML = `
+      <div style="width:${(stats.ontime / measured) * 100}%; background:#16a34a;"></div>
+      <div style="width:${(stats.early / measured) * 100}%; background:#f59e0b;"></div>
+      <div style="width:${(stats.late / measured) * 100}%; background:#ea580c;"></div>
+      <div style="width:${(stats.severe / measured) * 100}%; background:#dc2626;"></div>
+    `;
+  }
+
+  function renderFilteredBuses() {
+    const query = document.getElementById("routeFilter").value.trim().toLowerCase();
+    const pill = document.getElementById("status-pill");
+    busLayer.clearLayers();
+
+    let shown = 0;
+    const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
+
+    cachedBuses.forEach(bus => {
+      if (!bus.coordinates) return;
+      const [lon, lat] = bus.coordinates;
+      const line = String(bus.service?.line_name || "?");
+      const dest = bus.destination || "Not in service";
+      const fleet = String(bus.vehicle?.name || "Unknown");
+      const reg = String(bus.vehicle?.reg || "");
+      const heading = bus.heading;
+      const delaySecs = bus.delay;
+
+      if (query) {
+        const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
+        const matchesFleet = fleet.toLowerCase().includes(query) || reg.toLowerCase().includes(query);
+        if (!matchesLine && !matchesFleet) return;
+      }
+
+      let cls = "status-unknown", txt = "Not in service / No timetable", label = line;
+      if (delaySecs === null || delaySecs === undefined) {
+        stats.unsched++;
+      } else {
+        const dMins = Math.round((delaySecs / 60) * 10) / 10;
+        if (delaySecs < -59) {
+          cls = "status-early"; txt = `${Math.abs(dMins)} min early (Non-compliant)`; stats.early++;
+        } else if (delaySecs <= 359) {
+          cls = "status-ontime"; txt = delaySecs === 0 ? "On time (Compliant)" : `${Math.abs(dMins)} min ${delaySecs < 0 ? "early" : "late"} (Compliant)`; stats.ontime++;
+        } else if (delaySecs <= 600) {
+          cls = "status-late"; txt = `${dMins} min late (Non-compliant)`; stats.late++;
+        } else {
+          cls = "status-severe"; txt = `${dMins} min late (Severe)`; stats.severe++;
+        }
+        if (Math.abs(dMins) >= 1) label = `${line} (${dMins > 0 ? "+" : ""}${Math.round(dMins)}m)`;
+      }
+
+      if (delayedOnly && (delaySecs === null || delaySecs === undefined || delaySecs <= 359)) return;
+
+      const arrowHtml = (heading !== null && heading !== undefined)
+        ? `<div class="heading-ring" style="transform: rotate(${heading}deg);"><div class="heading-arrow"></div></div>`
+        : "";
+
+      const icon = L.divIcon({
+        className: "",
+        html: `<div class="bus-wrapper">${arrowHtml}<div class="bus-badge ${cls}">${label}</div></div>`,
+        iconSize: [56, 24]
+      });
+
+      const meta = extractTimetableMeta(bus);
+      const details = [
+        `<strong>Route ${line}</strong> → ${dest}`,
+        `<strong>Status:</strong> ${txt}`,
+        `<strong>Fleet / Reg:</strong> ${fleet}${reg && !fleet.includes(reg) ? " (" + reg + ")" : ""}`,
+        meta.operator ? `<strong>Operator:</strong> ${meta.operator}` : null,
+        meta.blockRef ? `<strong>Block / Duty Ref:</strong> ${meta.blockRef}` : `<strong>Block / Duty Ref:</strong> <em>Not in feed</em>`,
+        meta.journeyRef ? `<strong>Journey / Trip Ref:</strong> ${meta.journeyRef}` : null,
+        meta.origin ? `<strong>Origin:</strong> ${meta.origin}` : null,
+        meta.departureTime ? `<strong>Aimed Dep:</strong> ${meta.departureTime}` : null,
+        (heading !== null && heading !== undefined) ? `<strong>Heading:</strong> ${Math.round(heading)}°` : null,
+        meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null
+      ].filter(Boolean).join("<br>");
+
+      L.marker([lat, lon], { icon })
+        .bindPopup(details)
+        .addTo(busLayer);
+      shown++;
+    });
+
+    updateComplianceStats(stats);
+    pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${new Date().toLocaleTimeString()}`;
+  }
+
+  async function updateBuses() {
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
+      cachedBuses = await res.json();
+      renderFilteredBuses();
+    } catch (e) {
+      document.getElementById("status-pill").textContent = "Retrying feed...";
+    }
+  }
+
+  async function updateStops() {
+    if (map.getZoom() < 13) { stopLayer.clearLayers(); return; }
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/naptan?s=${b.getSouth()}&w=${b.getWest()}&n=${b.getNorth()}&e=${b.getEast()}`);
+      const stops = await res.json();
+      stopLayer.clearLayers();
+      stops.forEach(st => {
+        const isTiming = st.timing === "PTP" || st.timing === "TIP";
+        const isRail = st.atco.startsWith("910");
+        let pinClass = "stop-pin", pinChar = "B";
+        if (isRail) { pinClass += " rail-point"; pinChar = "R"; }
+        else if (isTiming) { pinClass += " timing-point"; pinChar = "T"; }
+        const icon = L.divIcon({ className: "", html: `<div class="${pinClass}" title="${st.name}">${pinChar}</div>`, iconSize: [16, 16] });
+        L.marker([st.lat, st.lon], { icon })
+          .bindPopup(`<strong>${st.name}${st.indicator ? " (" + st.indicator + ")" : ""}</strong><br>${st.street || st.locality ? `${st.street}${st.street && st.locality ? ", " : ""}${st.locality}<br>` : ""}<strong>ATCO:</strong> ${st.atco}<br><a href="https://bustimes.org/stops/${st.atco}" target="_blank" style="color:#0284c7; font-weight:700;">Live Stop Departures ↗</a>`)
+          .addTo(stopLayer);
+      });
+    } catch (e) {}
+  }
+
+  async function updateRoadworks() {
+    if (!TOMTOM_KEY) return;
+    try {
+      const url = `https://api.tomtom.com/traffic/services/5/incidentDetails?key=${TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95&fields={incidents{type,geometry{type,coordinates},properties{iconCategory,events{description},from,to,delay}}}`;
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const data = await res.json();
+      roadworksLayer.clearLayers();
+      (data.incidents || []).forEach(inc => {
+        const coords = inc.geometry?.coordinates;
+        if (!coords || !coords.length) return;
+        const pt = Array.isArray(coords[0]) ? coords[0] : coords;
+        const desc = inc.properties?.events?.[0]?.description || "Roadwork / Incident";
+        const icon = L.divIcon({ className: "", html: `<div class="work-badge">!</div>`, iconSize: [24, 24] });
+        L.marker([pt[1], pt[0]], { icon }).bindPopup(`<strong>${desc}</strong>`).addTo(roadworksLayer);
+      });
+    } catch (e) {}
+  }
+
+  map.on("moveend", () => { updateBuses(); updateStops(); });
+  updateBuses();
+  updateStops();
+  updateRoadworks();
+  setInterval(updateBuses, 15000);
+  setInterval(updateStops, 15000);
+  setInterval(updateRoadworks, 120000);
+</script>
+</body>
+</html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI).replace("__TOMTOM_KEY__", TOMTOM_KEY)
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+        elif self.path.startswith("/vehicles"):
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            req = urllib.request.Request(f"https://bustimes.org/vehicles.json?{qs}", headers={"User-Agent": "Mozilla/5.0"})
+            data = urllib.request.urlopen(req, timeout=15).read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path.startswith("/naptan"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            s, w, n, e = float(qs["s"][0]), float(qs["w"][0]), float(qs["n"][0]), float(qs["e"][0])
+            matching = [st for st in NAPTAN_STOPS if s <= st["lat"] <= n and w <= st["lon"] <= e][:700]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(matching).encode("utf-8"))
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(HTML.encode("utf-8"))
+
+    def log_message(self, *args):
+        pass
+
+if __name__ == "__main__":
+    threading.Thread(target=load_official_naptan_stops, daemon=True).start()
+    port = int(os.environ.get("PORT", 5100))
+    print(f"Cloud Web Server listening on 0.0.0.0:{port}", flush=True)
+    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as httpd:
+        httpd.serve_forever()
