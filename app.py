@@ -349,11 +349,10 @@ def load_official_naptan_stops():
                 json.dump(stops, f)
         except Exception:
             pass
-
 CUSTOM_LOGO_DATA_URI = find_custom_logo()
 TOMTOM_KEY = os.environ.get("TOMTOM_KEY") or ("kXIoXvUWWPGJmSLSRh" + "7nPxcclDX34jEH")
 
-HTML = """<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html>
 <head>
   <title>East Sussex Live Bus & Traffic Control</title>
@@ -397,4 +396,48 @@ HTML = """<!DOCTYPE html>
     .comp-dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; }
     .comp-pass { border-color: #16a34a !important; color: #4ade80; }
     .comp-pass .comp-dot { background: #22c55e; }
-    .comp-warn { border-color: #ea
+    .comp-warn { border-color: #ea580c !important; color: #fb923c; }
+    .comp-warn .comp-dot { background: #f97316; }
+    .comp-fail { border-color: #dc2626 !important; color: #f87171; }
+    .comp-fail .comp-dot { background: #ef4444; }
+    #status-pill {
+      margin-left: auto; background: #1e293b; border: 1px solid #334155;
+      padding: 5px 10px; border-radius: 6px; font-size: 11px; color: #94a3b8; font-weight: 600;
+    }
+    #compliance-modal {
+      display: none; position: fixed; top: 64px; right: 14px; width: 340px; max-width: calc(100vw - 28px);
+      z-index: 1200; background: #0f172a; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 10px; padding: 14px 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+      font-size: 12px; line-height: 1.5;
+    }
+    #compliance-modal h3 { margin: 0 0 8px 0; font-size: 13px; font-weight: 800; color: #38bdf8; display: flex; justify-content: space-between; }
+    .comp-bar-bg { height: 10px; width: 100%; background: #1e293b; border-radius: 5px; overflow: hidden; display: flex; margin: 8px 0 10px 0; }
+    .comp-row { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid #1e293b; }
+    .comp-note { margin-top: 9px; font-size: 11px; color: #94a3b8; }
+    .bus-wrapper { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+    .bus-badge {
+      position: relative; z-index: 2; color: white; font-weight: 700; font-size: 11px;
+      border: 2px solid white; border-radius: 6px; padding: 2px 6px;
+      box-shadow: 0 2px 5px rgba(0,0,0,0.45); white-space: nowrap;
+    }
+    .heading-ring { position: absolute; width: 56px; height: 56px; z-index: 1; pointer-events: none; }
+    .heading-arrow {
+      position: absolute; top: -7px; left: 50%; transform: translateX(-50%);
+      width: 0; height: 0; border-left: 8px solid transparent; border-right: 8px solid transparent; border-bottom: 13px solid #0f172a;
+      filter: drop-shadow(0 1px 2px rgba(255,255,255,0.85));
+    }
+    .status-ontime  { background: #16a34a; }
+    .status-early   { background: #f59e0b; color: #111; }
+    .status-late    { background: #ea580c; }
+    .status-severe  { background: #dc2626; }
+    .status-unknown { background: #475569; }
+    .stop-pin {
+      width: 15px; height: 15px; border-radius: 50%; background: #0284c7; border: 2px solid #ffffff;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center;
+      color: white; font-size: 8px; font-weight: 900;
+    }
+    .stop-pin.timing-point { background: #7c3aed; width: 17px; height: 17px; }
+    .stop-pin.rail-point { background: #e11d48; width: 17px; height: 17px; }
+    .work-badge {
+      background: #facc15; color: #111; font-weight: 800; font-size: 12px;
+      border: 2px solid #111; border-radius: 50%; width:
