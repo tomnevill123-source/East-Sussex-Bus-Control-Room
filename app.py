@@ -1,92 +1,4 @@
-import urllib.request
-import urllib.parse
-import json
-import csv
-import io
-import os
-import base64
-import glob
-import threading
-import http.server
-import socketserver
-
-NAPTAN_STOPS = []
-
-def find_custom_logo():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    for ext in ("png", "jpg", "jpeg", "svg", "webp", "PNG", "JPG", "JPEG", "SVG"):
-        matches = glob.glob(os.path.join(base_dir, f"logo*.{ext}"))
-        if matches:
-            path = matches[0]
-            mime = "image/svg+xml" if ext.lower() == "svg" else f"image/{ext.lower().replace('jpg', 'jpeg')}"
-            with open(path, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("ascii")
-            return f"data:{mime};base64,{b64}"
-    return ""
-
-def load_official_naptan_stops():
-    global NAPTAN_STOPS
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    for path in (os.path.join(base_dir, "east_sussex_naptan_cache.json"), "/tmp/east_sussex_naptan_cache.json"):
-        if os.path.exists(path) and os.path.getsize(path) > 10000:
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    NAPTAN_STOPS = json.load(f)
-                print(f"Loaded {len(NAPTAN_STOPS)} stops from cache.", flush=True)
-                return
-            except Exception:
-                pass
-
-    print("Downloading DfT NaPTAN stops in background...", flush=True)
-    stops = []
-    for area_code in ("140", "149", "910"):
-        try:
-            url = f"https://naptan.api.dft.gov.uk/v1/access-nodes?atcoAreaCodes={area_code}&dataFormat=csv"
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            raw_csv = urllib.request.urlopen(req, timeout=45).read().decode("utf-8-sig", errors="replace")
-            reader = csv.DictReader(io.StringIO(raw_csv))
-            for row in reader:
-                if (row.get("Status") or "active").strip().lower() in ("del", "deleted", "inactive"):
-                    continue
-                stop_type = (row.get("StopType") or "").strip()
-                if stop_type and stop_type not in ("BCT", "BCS", "BCQ", "BST", "RRL", "RSE", "RLY"):
-                    continue
-                try:
-                    lat = float(row.get("Latitude") or 0)
-                    lon = float(row.get("Longitude") or 0)
-                except ValueError:
-                    continue
-                if not (50.70 <= lat <= 51.15 and -0.35 <= lon <= 0.85):
-                    continue
-                stops.append({
-                    "atco": (row.get("ATCOCode") or "").strip(),
-                    "naptan": (row.get("NaptanCode") or "").strip(),
-                    "name": (row.get("CommonName") or "Bus Stop").strip(),
-                    "indicator": (row.get("Indicator") or "").strip(),
-                    "street": (row.get("Street") or "").strip(),
-                    "locality": (row.get("LocalityName") or "").strip(),
-                    "bearing": (row.get("Bearing") or "").strip(),
-                    "stop_type": stop_type,
-                    "bus_type": (row.get("BusStopType") or "").strip(),
-                    "timing": (row.get("TimingStatus") or "").strip(),
-                    "lat": round(lat, 6),
-                    "lon": round(lon, 6)
-                })
-        except Exception as e:
-            print(f"Warning ATCO {area_code}: {e}", flush=True)
-
-    NAPTAN_STOPS = stops
-    print(f"Background NaPTAN ready: {len(NAPTAN_STOPS)} stops.", flush=True)
-    if stops:
-        try:
-            with open("/tmp/east_sussex_naptan_cache.json", "w", encoding="utf-8") as f:
-                json.dump(stops, f)
-        except Exception:
-            pass
-
-CUSTOM_LOGO_DATA_URI = find_custom_logo()
-
-HTML = """<!DOCTYPE html>
+<!DOCTYPE html>
 <html>
 <head>
   <title>East Sussex Live Bus & Traffic Control</title>
@@ -166,4 +78,89 @@ HTML = """<!DOCTYPE html>
     .status-severe  { background: #dc2626; }
     .status-unknown { background: #475569; }
     .stop-pin {
-      width: 15px; height:
+      width: 15px; height: 15px; border-radius: 50%; background: #0284c7; border: 2px solid #ffffff;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.55); display: flex; align-items: center; justify-content: center;
+      color: white; font-size: 8px; font-weight: 900;
+    }
+    .stop-pin.timing-point { background: #7c3aed; width: 17px; height: 17px; }
+    .stop-pin.rail-point { background: #e11d48; width: 17px; height: 17px; }
+    .work-badge {
+      background: #facc15; color: #111; font-weight: 800; font-size: 12px;
+      border: 2px solid #111; border-radius: 50%; width: 22px; height: 22px;
+      line-height: 20px; text-align: center; box-shadow: 0 2px 5px rgba(0,0,0,0.4);
+    }
+    .legend {
+      background: rgba(255,255,255,0.95); padding: 10px 12px; border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.2); font-size: 12px; line-height: 1.6;
+    }
+    .dot { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+  </style>
+</head>
+<body>
+
+<div id="toolbar">
+  <div class="brand-box" id="brandBox"></div>
+  <div class="divider"></div>
+  <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
+  <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
+  <div class="divider"></div>
+  <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
+  <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
+  <button class="btn" onclick="jumpTo(50.8620, 0.2565, 14)">Hailsham</button>
+  <button class="btn" onclick="jumpTo(50.8715, 0.0115, 14)">Lewes Station</button>
+  <button class="btn" onclick="jumpTo(50.7950, 0.1600, 12)">All Corridor</button>
+  <div class="divider"></div>
+  <div id="compliance-pill" onclick="toggleComplianceModal()" title="Click for Statutory Doc 14 breakdown">
+    <span class="comp-dot"></span>
+    <span id="comp-text">Doc 14: --% (Target 95%)</span>
+  </div>
+  <div id="status-pill">Connecting...</div>
+</div>
+
+<div id="compliance-modal">
+  <h3>
+    <span>STC Statutory Doc 14 Compliance</span>
+    <span style="cursor:pointer; color:#94a3b8;" onclick="toggleComplianceModal()">✕</span>
+  </h3>
+  <div id="comp-summary" style="font-weight:700; font-size:13px;">Calculating live adherence...</div>
+  <div class="comp-bar-bg" id="comp-bar"></div>
+  <div class="comp-row"><span>✅ Compliant (-59s to +5m59s):</span><strong id="c-ontime">0</strong></div>
+  <div class="comp-row"><span>⚠️ Early (&gt; 1 min early):</span><strong id="c-early" style="color:#fbbf24;">0</strong></div>
+  <div class="comp-row"><span>🟠 Late (+6m to +10m):</span><strong id="c-late" style="color:#fb923c;">0</strong></div>
+  <div class="comp-row"><span>🔴 Severe (&gt; 10 min late):</span><strong id="c-severe" style="color:#f87171;">0</strong></div>
+  <div class="comp-row" style="border-bottom:none;"><span>⚪ Excluded (Dead run / No timetable):</span><strong id="c-unsched" style="color:#94a3b8;">0</strong></div>
+  <div class="comp-note" id="comp-regulatory-note">
+    Traffic Commissioner benchmark: <strong>95.0%</strong> within tolerance window.
+  </div>
+</div>
+
+<div id="map"></div>
+
+<script>
+  const CUSTOM_LOGO = "__CUSTOM_LOGO__";
+  const TOMTOM_KEY = "kXIoXvUWWPGJmSLSRh7nPxcclDX34jEH";
+
+  (function initBrand() {
+    const box = document.getElementById("brandBox");
+    if (CUSTOM_LOGO) {
+      box.innerHTML = `<img src="${CUSTOM_LOGO}" alt="Logo" /><div><div class="brand-title">EAST SUSSEX</div><div class="brand-sub">Bus & Traffic Control</div></div>`;
+    } else {
+      box.innerHTML = `
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect width="36" height="36" rx="8" fill="#0284c7"/>
+          <circle cx="18" cy="18" r="11" stroke="#ffffff" stroke-width="3.2"/>
+          <rect x="4" y="15.5" width="28" height="5" rx="1.5" fill="#facc15"/>
+        </svg>
+        <div>
+          <div class="brand-title">EAST SUSSEX</div>
+          <div class="brand-sub">Control Room</div>
+        </div>
+      `;
+    }
+  })();
+
+  const osmStandard = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" });
+  const voyagerMap = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
+  const positronLight = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
+  const darkMatter = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
+  const satelliteMap = L.tileLayer("
