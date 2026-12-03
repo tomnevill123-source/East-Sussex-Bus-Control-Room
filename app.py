@@ -5,6 +5,7 @@ import csv
 import io
 import os
 import time
+import sqlite3
 import base64
 import glob
 import threading
@@ -16,6 +17,239 @@ NAPTAN_STOPS = []
 VEHICLE_TRAILS = {}
 TRAILS_LOCK = threading.Lock()
 MAX_SERVER_TRAIL_POINTS = 120
+ANALYTICS_DB_PATH = os.environ.get("ANALYTICS_DB_PATH", "/tmp/east_sussex_analytics.db")
+ANALYTICS_DB_LOCK = threading.Lock()
+ANALYTICS_DB_INITIALIZED = False
+
+def get_analytics_conn():
+    conn = sqlite3.connect(ANALYTICS_DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_analytics_db():
+    global ANALYTICS_DB_INITIALIZED
+    if ANALYTICS_DB_INITIALIZED:
+        return
+    with ANALYTICS_DB_LOCK:
+        if ANALYTICS_DB_INITIALIZED:
+            return
+        conn = get_analytics_conn()
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS telemetry_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at TEXT NOT NULL,
+                ts REAL NOT NULL,
+                season TEXT NOT NULL,
+                day_type TEXT NOT NULL,
+                hour_of_day INTEGER NOT NULL,
+                month_num INTEGER NOT NULL,
+                total_buses INTEGER NOT NULL,
+                tracked_buses INTEGER NOT NULL,
+                compliant_buses INTEGER NOT NULL,
+                early_buses INTEGER NOT NULL,
+                late_buses INTEGER NOT NULL,
+                severe_buses INTEGER NOT NULL,
+                avg_delay_sec REAL,
+                doc14_pct REAL,
+                traffic_congestion_pct REAL,
+                active_incidents INTEGER DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_season_hour
+                ON telemetry_snapshots(season, hour_of_day);
+            CREATE INDEX IF NOT EXISTS idx_snapshots_ts
+                ON telemetry_snapshots(ts);
+        """)
+        conn.commit()
+        conn.close()
+        ANALYTICS_DB_INITIALIZED = True
+
+def get_uk_season(dt):
+    m = dt.month
+    if m in (3, 4, 5):
+        return "Spring"
+    if m in (6, 7, 8):
+        return "Summer"
+    if m in (9, 10, 11):
+        return "Autumn"
+    return "Winter"
+
+def sample_corridor_congestion():
+    if not TOMTOM_KEY:
+        return None, 0
+    probe_points = [
+        (50.7685, 0.2845),  # Eastbourne Town Centre
+        (50.8195, 0.2445),  # Polegate A27 / A22
+        (50.8620, 0.2565),  # Hailsham High St / A22
+        (50.8715, 0.0115),  # Lewes Station / A26
+    ]
+    ratios = []
+    for lat, lon in probe_points:
+        try:
+            url = (
+                f"https://api.tomtom.com/traffic/services/4/flowSegmentData/relative0/10/json"
+                f"?point={lat},{lon}&key={TOMTOM_KEY}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+            seg = data.get("flowSegmentData") or {}
+            cur = float(seg.get("currentSpeed") or 0)
+            ff = float(seg.get("freeFlowSpeed") or 0)
+            if ff > 0 and cur > 0:
+                congestion = max(0.0, min(100.0, (1.0 - (cur / ff)) * 100.0))
+                ratios.append(congestion)
+        except Exception:
+            pass
+
+    incidents_count = 0
+    try:
+        inc_url = (
+            f"https://api.tomtom.com/traffic/services/5/incidentDetails"
+            f"?key={TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95"
+        )
+        req = urllib.request.Request(inc_url, headers={"User-Agent": "Mozilla/5.0"})
+        inc_data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
+        incidents_count = len(inc_data.get("incidents") or [])
+    except Exception:
+        pass
+
+    avg_cong = round(sum(ratios) / len(ratios), 1) if ratios else None
+    return avg_cong, incidents_count
+
+def record_telemetry_snapshot(buses):
+    init_analytics_db()
+    if not isinstance(buses, list) or not buses:
+        return
+    now = datetime.now()
+    now_ts = time.time()
+
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        last_row = conn.execute(
+            "SELECT ts FROM telemetry_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if last_row and (now_ts - float(last_row["ts"])) < 55:
+            conn.close()
+            return
+
+        total = len(buses)
+        compliant = early = late = severe = 0
+        delays = []
+        for b in buses:
+            d = b.get("delay")
+            if d is None:
+                continue
+            delays.append(float(d))
+            if d < -59:
+                early += 1
+            elif d <= 359:
+                compliant += 1
+            elif d <= 600:
+                late += 1
+            else:
+                severe += 1
+
+        tracked = compliant + early + late + severe
+        avg_delay = round(sum(delays) / len(delays), 1) if delays else None
+        doc14 = round((compliant / tracked) * 100.0, 1) if tracked > 0 else None
+        cong_pct, inc_count = sample_corridor_congestion()
+
+        conn.execute(
+            """
+            INSERT INTO telemetry_snapshots (
+                recorded_at, ts, season, day_type, hour_of_day, month_num,
+                total_buses, tracked_buses, compliant_buses, early_buses,
+                late_buses, severe_buses, avg_delay_sec, doc14_pct,
+                traffic_congestion_pct, active_incidents
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now.strftime("%Y-%m-%d %H:%M:%S"),
+                now_ts,
+                get_uk_season(now),
+                "Weekend" if now.weekday() >= 5 else "Weekday",
+                now.hour,
+                now.month,
+                total,
+                tracked,
+                compliant,
+                early,
+                late,
+                severe,
+                avg_delay,
+                doc14,
+                cong_pct,
+                inc_count,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+def get_analytics_payload(season="ALL", day_type="ALL"):
+    init_analytics_db()
+    where = []
+    params = []
+    if season and season != "ALL":
+        where.append("season = ?")
+        params.append(season)
+    if day_type and day_type != "ALL":
+        where.append("day_type = ?")
+        params.append(day_type)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    conn = get_analytics_conn()
+    summary = conn.execute(
+        f"""
+        SELECT
+            COUNT(*) AS samples,
+            ROUND(AVG(doc14_pct), 1) AS avg_doc14,
+            ROUND(AVG(avg_delay_sec) / 60.0, 2) AS avg_delay_mins,
+            ROUND(AVG(traffic_congestion_pct), 1) AS avg_congestion,
+            ROUND(AVG(total_buses), 1) AS avg_active_buses,
+            MIN(recorded_at) AS first_sample,
+            MAX(recorded_at) AS last_sample
+        FROM telemetry_snapshots
+        {where_sql}
+        """,
+        params,
+    ).fetchone()
+
+    hourly_rows = conn.execute(
+        f"""
+        SELECT
+            hour_of_day,
+            COUNT(*) AS samples,
+            ROUND(AVG(doc14_pct), 1) AS doc14_pct,
+            ROUND(AVG(avg_delay_sec) / 60.0, 2) AS avg_delay_mins,
+            ROUND(AVG(traffic_congestion_pct), 1) AS congestion_pct,
+            ROUND(AVG(total_buses), 1) AS avg_buses
+        FROM telemetry_snapshots
+        {where_sql}
+        GROUP BY hour_of_day
+        ORDER BY hour_of_day ASC
+        """,
+        params,
+    ).fetchall()
+
+    seasonal_rows = conn.execute(
+        """
+        SELECT
+            season,
+            COUNT(*) AS samples,
+            ROUND(AVG(doc14_pct), 1) AS doc14_pct,
+            ROUND(AVG(avg_delay_sec) / 60.0, 2) AS avg_delay_mins,
+            ROUND(AVG(traffic_congestion_pct), 1) AS congestion_pct,
+            ROUND(AVG(total_buses), 1) AS avg_buses
+        FROM telemetry_snapshots
+        GROUP BY season
+        """
+    ).fetchall()
+    conn.close()
+
+    return {
+        "summary": dict(summary) if summary else {},
+        "hourly": [dict(r) for r in hourly_rows],
+        "seasonal": [dict(r) for r in seasonal_rows],
+    }
 
 def get_bus_key_py(bus):
     v = bus.get("vehicle") or {}
@@ -51,6 +285,10 @@ def record_vehicles_batch(buses):
         stale_keys = [k for k, pts in VEHICLE_TRAILS.items() if not pts or (now_ts - pts[-1].get("ts", now_ts)) > 10800]
         for k in stale_keys:
             del VEHICLE_TRAILS[k]
+    try:
+        record_telemetry_snapshot(buses)
+    except Exception:
+        pass
 
 def background_vehicle_tracker():
     # Continuously track East Sussex / Brighton / Lewes / Hastings / Tunbridge Wells corridor every 15s
@@ -148,6 +386,7 @@ HTML = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -254,6 +493,39 @@ HTML = """<!DOCTYPE html>
     .fleet-row:hover { border-color: #38bdf8; }
     .fleet-row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
     .fleet-pill { padding: 1px 6px; border-radius: 4px; font-weight: 800; font-size: 11px; color: white; }
+    #analytics-drawer {
+      display: none; position: fixed; top: 56px; left: 0; right: 0; bottom: 0;
+      z-index: 1250; background: #0b1120; color: #f8fafc; overflow-y: auto;
+      padding: 18px 22px 34px 22px;
+    }
+    .an-header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; border-bottom: 1px solid #1e293b; padding-bottom: 12px; margin-bottom: 16px;
+    }
+    .an-title { font-size: 16px; font-weight: 800; color: #38bdf8; }
+    .an-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .an-select {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .kpi-card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 13px 15px;
+    }
+    .kpi-label { font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: 700; }
+    .kpi-val { font-size: 22px; font-weight: 800; color: #f8fafc; margin-top: 4px; }
+    .kpi-sub { font-size: 11px; color: #38bdf8; margin-top: 2px; }
+    .chart-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px;
+    }
+    .chart-card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px 16px;
+    }
+    .chart-card h4 { margin: 0 0 10px 0; font-size: 13px; color: #e2e8f0; }
+    .chart-wrap { position: relative; height: 270px; width: 100%; }
   </style>
 </head>
 <body>
@@ -275,6 +547,7 @@ HTML = """<!DOCTYPE html>
     <span class="comp-dot"></span>
     <span id="comp-text">Doc 14: --% (Target 95%)</span>
   </div>
+  <button id="analyticsBtn" class="btn" style="border-color:#38bdf8; color:#38bdf8;" onclick="toggleAnalyticsDrawer()">KPIs & Seasonal Trends</button>
   <button id="refreshToggle" class="btn" onclick="toggleAutoRefresh()" title="Pause or resume 15s live feed">Auto: 15s</button>
   <div id="status-pill">Connecting...</div>
 </div>
@@ -302,6 +575,69 @@ HTML = """<!DOCTYPE html>
     <span style="cursor:pointer; color:#94a3b8; font-size:15px;" onclick="toggleFleetBoard()">✕</span>
   </div>
   <div id="fleet-board-list"></div>
+</div>
+
+<div id="analytics-drawer">
+  <div class="an-header">
+    <div>
+      <div class="an-title">East Sussex Bus & Traffic Flow Analytics (Time-of-Day & Seasonal KPIs)</div>
+      <div id="an-meta" style="font-size:11px; color:#94a3b8;">Loading historical telemetry...</div>
+    </div>
+    <div class="an-controls">
+      <select id="anSeason" class="an-select" onchange="loadAnalyticsData()">
+        <option value="ALL">All Seasons</option>
+        <option value="Spring">Spring (Mar–May)</option>
+        <option value="Summer">Summer (Jun–Aug)</option>
+        <option value="Autumn">Autumn (Sep–Nov)</option>
+        <option value="Winter">Winter (Dec–Feb)</option>
+      </select>
+      <select id="anDayType" class="an-select" onchange="loadAnalyticsData()">
+        <option value="ALL">All Days (Mon–Sun)</option>
+        <option value="Weekday">Weekdays (Mon–Fri)</option>
+        <option value="Weekend">Weekends (Sat–Sun)</option>
+      </select>
+      <a href="/analytics/export.csv" class="btn" style="text-decoration:none;">Export CSV</a>
+      <button class="btn active-delay" onclick="toggleAnalyticsDrawer()">Back to Live Map</button>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Avg Doc 14 Punctuality</div>
+      <div class="kpi-val" id="kpi-doc14">--%</div>
+      <div class="kpi-sub">Statutory Target: 95.0%</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Mean Schedule Deviation</div>
+      <div class="kpi-val" id="kpi-delay">-- min</div>
+      <div class="kpi-sub">+ late / - early</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Corridor Traffic Congestion</div>
+      <div class="kpi-val" id="kpi-cong">--%</div>
+      <div class="kpi-sub">Eastbourne • A27 • Hailsham • Lewes</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Avg Active Fleet / Snapshot</div>
+      <div class="kpi-val" id="kpi-buses">--</div>
+      <div class="kpi-sub" id="kpi-samples">0 logged snapshots</div>
+    </div>
+  </div>
+
+  <div class="chart-grid">
+    <div class="chart-card">
+      <h4>Time-of-Day Profile: Bus Delay (mins) vs Traffic Congestion (%)</h4>
+      <div class="chart-wrap"><canvas id="hourlyChart"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h4>Time-of-Day Profile: Doc 14 Punctuality (%) & Active Fleet Volume</h4>
+      <div class="chart-wrap"><canvas id="punctualityChart"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h4>Seasonal Comparison: Punctuality (%) vs Traffic Congestion (%)</h4>
+      <div class="chart-wrap"><canvas id="seasonalChart"></canvas></div>
+    </div>
+  </div>
 </div>
 
 <div id="map"></div>
@@ -742,6 +1078,115 @@ HTML = """<!DOCTYPE html>
     document.getElementById("refreshToggle").textContent = `Auto: ${refreshCountdown}s`;
   }, 1000);
   setInterval(updateRoadworks, 120000);
+
+  let hourlyChartInst = null;
+  let punctualityChartInst = null;
+  let seasonalChartInst = null;
+
+  function toggleAnalyticsDrawer() {
+    const drawer = document.getElementById("analytics-drawer");
+    const btn = document.getElementById("analyticsBtn");
+    const open = drawer.style.display !== "block";
+    drawer.style.display = open ? "block" : "none";
+    if (btn) btn.classList.toggle("active-delay", open);
+    if (open) loadAnalyticsData();
+  }
+
+  async function loadAnalyticsData() {
+    const season = document.getElementById("anSeason").value;
+    const dayType = document.getElementById("anDayType").value;
+    try {
+      const res = await fetch(`/analytics/data?season=${encodeURIComponent(season)}&day_type=${encodeURIComponent(dayType)}`);
+      const data = await res.json();
+      const s = data.summary || {};
+
+      document.getElementById("kpi-doc14").textContent = (s.avg_doc14 !== null && s.avg_doc14 !== undefined) ? `${s.avg_doc14}%` : "N/A";
+      document.getElementById("kpi-delay").textContent = (s.avg_delay_mins !== null && s.avg_delay_mins !== undefined) ? `${s.avg_delay_mins > 0 ? "+" : ""}${s.avg_delay_mins} min` : "N/A";
+      document.getElementById("kpi-cong").textContent = (s.avg_congestion !== null && s.avg_congestion !== undefined) ? `${s.avg_congestion}%` : "N/A";
+      document.getElementById("kpi-buses").textContent = s.avg_active_buses ?? "0";
+      document.getElementById("kpi-samples").textContent = `${s.samples || 0} logged 1-min snapshots`;
+      document.getElementById("an-meta").textContent = s.first_sample
+        ? `Recording window: ${s.first_sample} → ${s.last_sample} (auto-sampled every 60s)`
+        : "Collecting initial snapshots — leave the service running to build hourly & seasonal curves.";
+
+      const hours = Array.from({ length: 24 }, (_, h) => h);
+      const byHour = {};
+      (data.hourly || []).forEach(r => { byHour[r.hour_of_day] = r; });
+
+      const labels = hours.map(h => `${String(h).padStart(2, "0")}:00`);
+      const delaySeries = hours.map(h => byHour[h]?.avg_delay_mins ?? null);
+      const congSeries = hours.map(h => byHour[h]?.congestion_pct ?? null);
+      const doc14Series = hours.map(h => byHour[h]?.doc14_pct ?? null);
+      const fleetSeries = hours.map(h => byHour[h]?.avg_buses ?? null);
+
+      if (hourlyChartInst) hourlyChartInst.destroy();
+      hourlyChartInst = new Chart(document.getElementById("hourlyChart"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Avg Bus Delay (mins)", data: delaySeries, borderColor: "#f97316", backgroundColor: "rgba(249,115,22,0.2)", tension: 0.3, yAxisID: "y" },
+            { label: "Traffic Congestion (%)", data: congSeries, borderColor: "#ef4444", backgroundColor: "rgba(239,68,68,0.18)", tension: 0.3, yAxisID: "y1" }
+          ]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          scales: {
+            x: { ticks: { color: "#94a3b8" }, grid: { color: "#1e293b" } },
+            y: { position: "left", ticks: { color: "#fb923c" }, grid: { color: "#1e293b" }, title: { display: true, text: "Delay (mins)", color: "#fb923c" } },
+            y1: { position: "right", min: 0, max: 100, ticks: { color: "#f87171" }, grid: { drawOnChartArea: false }, title: { display: true, text: "Congestion %", color: "#f87171" } }
+          },
+          plugins: { legend: { labels: { color: "#e2e8f0" } } }
+        }
+      });
+
+      if (punctualityChartInst) punctualityChartInst.destroy();
+      punctualityChartInst = new Chart(document.getElementById("punctualityChart"), {
+        data: {
+          labels,
+          datasets: [
+            { type: "line", label: "Doc 14 Compliance (%)", data: doc14Series, borderColor: "#22c55e", tension: 0.3, yAxisID: "y" },
+            { type: "bar", label: "Active Buses Tracked", data: fleetSeries, backgroundColor: "rgba(56,189,248,0.35)", yAxisID: "y1" }
+          ]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          scales: {
+            x: { ticks: { color: "#94a3b8" }, grid: { color: "#1e293b" } },
+            y: { position: "left", min: 0, max: 100, ticks: { color: "#4ade80" }, grid: { color: "#1e293b" } },
+            y1: { position: "right", ticks: { color: "#38bdf8" }, grid: { drawOnChartArea: false } }
+          },
+          plugins: { legend: { labels: { color: "#e2e8f0" } } }
+        }
+      });
+
+      const seasonOrder = ["Spring", "Summer", "Autumn", "Winter"];
+      const bySeason = {};
+      (data.seasonal || []).forEach(r => { bySeason[r.season] = r; });
+
+      if (seasonalChartInst) seasonalChartInst.destroy();
+      seasonalChartInst = new Chart(document.getElementById("seasonalChart"), {
+        type: "bar",
+        data: {
+          labels: seasonOrder,
+          datasets: [
+            { label: "Doc 14 Punctuality (%)", data: seasonOrder.map(sn => bySeason[sn]?.doc14_pct ?? 0), backgroundColor: "#22c55e" },
+            { label: "Traffic Congestion (%)", data: seasonOrder.map(sn => bySeason[sn]?.congestion_pct ?? 0), backgroundColor: "#ef4444" }
+          ]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          scales: {
+            x: { ticks: { color: "#94a3b8" }, grid: { color: "#1e293b" } },
+            y: { min: 0, max: 100, ticks: { color: "#94a3b8" }, grid: { color: "#1e293b" } }
+          },
+          plugins: { legend: { labels: { color: "#e2e8f0" } } }
+        }
+      });
+    } catch (e) {
+      document.getElementById("an-meta").textContent = "Unable to load analytics data.";
+    }
+  }
 </script>
 </body>
 </html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI)
@@ -752,7 +1197,32 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/health":
+        if self.path.startswith("/analytics/data"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            season = (qs.get("season") or ["ALL"])[0]
+            day_type = (qs.get("day_type") or ["ALL"])[0]
+            payload = get_analytics_payload(season=season, day_type=day_type)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+        elif self.path.startswith("/analytics/export.csv"):
+            init_analytics_db()
+            conn = get_analytics_conn()
+            rows = conn.execute("SELECT * FROM telemetry_snapshots ORDER BY id ASC").fetchall()
+            conn.close()
+            buf = io.StringIO()
+            if rows:
+                writer = csv.writer(buf)
+                writer.writerow(rows[0].keys())
+                for r in rows:
+                    writer.writerow([r[k] for k in r.keys()])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", "attachment; filename=east_sussex_bus_traffic_kpis.csv")
+            self.end_headers()
+            self.wfile.write(buf.getvalue().encode("utf-8"))
+        elif self.path == "/health":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
@@ -835,6 +1305,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 if __name__ == "__main__":
+    init_analytics_db()
     threading.Thread(target=load_official_naptan_stops, daemon=True).start()
     threading.Thread(target=background_vehicle_tracker, daemon=True).start()
     port = int(os.environ.get("PORT", 5100))
