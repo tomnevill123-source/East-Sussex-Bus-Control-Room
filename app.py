@@ -441,3 +441,4 @@ HTML = r"""<!DOCTYPE html>
     .work-badge {
       background: #facc15; color: #111; font-weight: 800; font-size: 12px;
       border: 2px solid #111; border-radius: 50%; width:
+      }
