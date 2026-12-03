@@ -189,19 +189,10 @@ def query_telemetry_kpis(season_filter="ALL"):
         if season_filter in ("Winter", "Spring", "Summer", "Autumn"):
             where_sql = " WHERE season = ?"
             params.append(season_filter)
-
-        q1 = (
+q1 = (
             "SELECT COUNT(*) AS snapshots, MIN(recorded_at) AS first_seen, MAX(recorded_at) AS last_seen, "
             "AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses, AVG(avg_delay_sec) AS avg_delay_sec, "
             "SUM(compliant_buses) AS sum_compliant, SUM(tracked_buses) AS sum_tracked, "
             "AVG(total_roadworks) AS avg_roadworks, MAX(total_roadworks) AS peak_roadworks "
-            "FROM telemetry_snapshots" + where_sql
-        )
+            "FROM telemetry_snapshots" + where_sql)
         cur.execute(q1, params)
-        summary_row = dict(cur.fetchone())
-
-        q2 = (
-            "SELECT hour_of_day, COUNT(*) AS samples, AVG(total_buses) AS avg_buses, "
-            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
-            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks "
-            "FROM telemetry_snapshots" + where_sql +
