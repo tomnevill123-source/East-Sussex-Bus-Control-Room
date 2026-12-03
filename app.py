@@ -4,13 +4,66 @@ import json
 import csv
 import io
 import os
+import time
 import base64
 import glob
 import threading
 import http.server
 import socketserver
+from datetime import datetime
 
 NAPTAN_STOPS = []
+VEHICLE_TRAILS = {}
+TRAILS_LOCK = threading.Lock()
+MAX_SERVER_TRAIL_POINTS = 120
+
+def get_bus_key_py(bus):
+    v = bus.get("vehicle") or {}
+    svc = bus.get("service") or {}
+    return str(v.get("id") or v.get("reg") or v.get("name") or f"{svc.get('line_name', '?')}-{bus.get('destination', '')}")
+
+def record_vehicles_batch(buses):
+    if not isinstance(buses, list):
+        return
+    now_str = datetime.now().strftime("%H:%M:%S")
+    now_ts = time.time()
+    with TRAILS_LOCK:
+        for bus in buses:
+            coords = bus.get("coordinates")
+            if not coords or len(coords) < 2:
+                continue
+            lon, lat = coords[0], coords[1]
+            key = get_bus_key_py(bus)
+            pts = VEHICLE_TRAILS.setdefault(key, [])
+            if not pts or abs(pts[-1]["lat"] - lat) > 0.00003 or abs(pts[-1]["lon"] - lon) > 0.00003:
+                pts.append({
+                    "lat": lat,
+                    "lon": lon,
+                    "time": now_str,
+                    "ts": now_ts,
+                    "delay": bus.get("delay")
+                })
+                if len(pts) > MAX_SERVER_TRAIL_POINTS:
+                    del pts[:-MAX_SERVER_TRAIL_POINTS]
+            else:
+                pts[-1]["ts"] = now_ts
+        # Prune stale trails older than 3 hours
+        stale_keys = [k for k, pts in VEHICLE_TRAILS.items() if not pts or (now_ts - pts[-1].get("ts", now_ts)) > 10800]
+        for k in stale_keys:
+            del VEHICLE_TRAILS[k]
+
+def background_vehicle_tracker():
+    # Continuously track East Sussex / Brighton / Lewes / Hastings / Tunbridge Wells corridor every 15s
+    corridor_url = "https://bustimes.org/vehicles.json?ymax=51.15&ymin=50.72&xmax=0.85&xmin=-0.30"
+    while True:
+        try:
+            req = urllib.request.Request(corridor_url, headers={"User-Agent": "Mozilla/5.0"})
+            raw = urllib.request.urlopen(req, timeout=15).read()
+            buses = json.loads(raw.decode("utf-8"))
+            record_vehicles_batch(buses)
+        except Exception:
+            pass
+        time.sleep(15)
 
 def find_custom_logo():
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -209,12 +262,8 @@ HTML = """<!DOCTYPE html>
   <div class="brand-box" id="brandBox"></div>
   <div class="divider"></div>
   <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
-  <select id="operatorFilter" class="btn" onchange="renderFilteredBuses()" style="max-width:175px; background:#1e293b; color:#f8fafc;">
-    <option value="" style="background:#0f172a; color:#f8fafc;">All Operators</option>
-  </select>
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
   <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
-  <button class="btn" onclick="clearTrails()" title="Reset recorded bus paths">Clear Trails</button>
   <div class="divider"></div>
   <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
   <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
@@ -303,7 +352,6 @@ HTML = """<!DOCTYPE html>
     },
     {
       "Live Buses": busLayer,
-      "Bus Breadcrumb Trails": trailLayer,
       "Official DfT NaPTAN Stops": stopLayer,
       "Roadworks & Closures": roadworksLayer,
       "Railway Lines (OpenRailwayMap)": railOverlay,
@@ -333,12 +381,11 @@ HTML = """<!DOCTYPE html>
   legend.addTo(map);
 
   let cachedBuses = [];
-  let busHistory = {};
-  let focusedBusKey = null;
+  let selectedBusKey = null;
+  let selectedBusTrail = [];
   let delayedOnly = false;
   let autoRefreshEnabled = true;
   let refreshCountdown = 15;
-  const MAX_TRAIL_POINTS = 40;
 
   function jumpTo(lat, lon, zoom) { map.setView([lat, lon], zoom); }
 
@@ -392,33 +439,60 @@ HTML = """<!DOCTYPE html>
     return String(v.id || v.reg || v.name || `${bus.service?.line_name || "?"}-${bus.destination || ""}`);
   }
 
-  function recordBusPositions(buses) {
-    const nowLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    buses.forEach(bus => {
-      if (!bus.coordinates) return;
-      const [lon, lat] = bus.coordinates;
-      const key = getBusKey(bus);
-      if (!busHistory[key]) busHistory[key] = [];
-      const pts = busHistory[key];
-      const last = pts[pts.length - 1];
-      if (!last || Math.abs(last.lat - lat) > 0.00003 || Math.abs(last.lon - lon) > 0.00003) {
-        pts.push({ lat, lon, time: nowLabel, delay: bus.delay });
-        if (pts.length > MAX_TRAIL_POINTS) pts.shift();
-      }
-    });
+  async function selectBusForTrail(key) {
+    selectedBusKey = key;
+    try {
+      const res = await fetch(`/trail?key=${encodeURIComponent(key)}`);
+      selectedBusTrail = await res.json();
+    } catch (e) {
+      selectedBusTrail = [];
+    }
+    drawSelectedTrail();
   }
 
-  function clearTrails() {
-    busHistory = {};
-    focusedBusKey = null;
+  function clearSelectedTrail() {
+    selectedBusKey = null;
+    selectedBusTrail = [];
     trailLayer.clearLayers();
-    renderFilteredBuses();
   }
 
-  function focusBusTrail(key, lat, lon) {
-    focusedBusKey = (focusedBusKey === key) ? null : key;
-    map.setView([lat, lon], Math.max(map.getZoom(), 16));
-    renderFilteredBuses();
+  function drawSelectedTrail() {
+    trailLayer.clearLayers();
+    if (!selectedBusKey || !selectedBusTrail || selectedBusTrail.length === 0) return;
+
+    const activeBus = cachedBuses.find(b => getBusKey(b) === selectedBusKey);
+    const pts = [...selectedBusTrail];
+    if (activeBus && activeBus.coordinates) {
+      const [lon, lat] = activeBus.coordinates;
+      const last = pts[pts.length - 1];
+      if (!last || Math.abs(last.lat - lat) > 0.00001 || Math.abs(last.lon - lon) > 0.00001) {
+        pts.push({ lat, lon, time: "Live now", delay: activeBus.delay });
+      }
+    }
+
+    if (pts.length >= 2) {
+      const latlngs = pts.map(p => [p.lat, p.lon]);
+      L.polyline(latlngs, {
+        color: "#0284c7",
+        weight: 5,
+        opacity: 0.92
+      }).addTo(trailLayer);
+    }
+
+    pts.slice(0, -1).forEach((pt, idx) => {
+      const d = pt.delay;
+      const dotColor = (d === null || d === undefined) ? "#64748b"
+        : (d < -59 ? "#f59e0b" : (d <= 359 ? "#16a34a" : (d <= 600 ? "#ea580c" : "#dc2626")));
+      L.circleMarker([pt.lat, pt.lon], {
+        radius: idx === 0 ? 5.5 : 3.5,
+        color: "#ffffff",
+        weight: 1.5,
+        fillColor: idx === 0 ? "#0f172a" : dotColor,
+        fillOpacity: 0.95
+      })
+      .bindTooltip(`${idx === 0 ? "Start tracked: " : "Recorded at "}${pt.time}`, { direction: "top" })
+      .addTo(trailLayer);
+    });
   }
 
   function toggleFleetBoard() {
@@ -442,22 +516,7 @@ HTML = """<!DOCTYPE html>
       btn.classList.add("active-delay");
     }
   }
-  function syncOperatorDropdown(buses) {
-    const sel = document.getElementById("operatorFilter");
-    const current = sel.value;
-    const counts = {};
-    buses.forEach(b => {
-      const op = extractTimetableMeta(b).operator;
-      if (op) {
-        const key = String(op).trim();
-        counts[key] = (counts[key] || 0) + 1;
-      }
-    });
-    const sorted = Object.keys(counts).sort();
-    sel.innerHTML = `<option value="" style="background:#0f172a; color:#f8fafc;">All Operators (${sorted.length})</option>` +
-      sorted.map(o => `<option value="${o.replace(/"/g, "&quot;")}" style="background:#0f172a; color:#f8fafc;">${o} (${counts[o]})</option>`).join("");
-    if (sorted.includes(current)) sel.value = current;
-  }
+
 
   function updateComplianceStats(stats) {
     const pill = document.getElementById("compliance-pill");
@@ -506,11 +565,9 @@ HTML = """<!DOCTYPE html>
 
   function renderFilteredBuses() {
     const query = document.getElementById("routeFilter").value.trim().toLowerCase();
-    const opFilter = document.getElementById("operatorFilter").value;
     const pill = document.getElementById("status-pill");
     const boardList = document.getElementById("fleet-board-list");
     busLayer.clearLayers();
-    trailLayer.clearLayers();
 
     let shown = 0;
     const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
@@ -526,8 +583,6 @@ HTML = """<!DOCTYPE html>
       const heading = bus.heading;
       const delaySecs = bus.delay;
       const meta = extractTimetableMeta(bus);
-
-      if (opFilter && String(meta.operator || "") !== opFilter) return;
 
       if (query) {
         const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
@@ -581,39 +636,17 @@ HTML = """<!DOCTYPE html>
       ].filter(Boolean).join("<br>");
 
       const busKey = getBusKey(bus);
-      const trailPts = busHistory[busKey] || [];
-      const trailColor = (delaySecs === null || delaySecs === undefined) ? "#64748b"
-        : (delaySecs < -59 ? "#f59e0b" : (delaySecs <= 359 ? "#16a34a" : (delaySecs <= 600 ? "#ea580c" : "#dc2626")));
-      const isFocused = focusedBusKey === busKey;
-
-      if (trailPts.length >= 2) {
-        const latlngs = trailPts.map(p => [p.lat, p.lon]);
-        L.polyline(latlngs, {
-          color: isFocused ? "#0284c7" : trailColor,
-          weight: isFocused ? 5 : 3,
-          opacity: isFocused ? 0.95 : 0.7,
-          dashArray: isFocused ? null : "6, 6"
-        }).addTo(trailLayer);
-      }
-
-      trailPts.slice(0, -1).forEach((pt, idx) => {
-        L.circleMarker([pt.lat, pt.lon], {
-          radius: isFocused ? 4 : 2.5,
-          color: "#ffffff",
-          weight: 1,
-          fillColor: isFocused ? "#0284c7" : trailColor,
-          fillOpacity: 0.85
-        })
-        .bindTooltip(`${line} (${fleet}) at ${pt.time}`, { direction: "top" })
-        .addTo(trailLayer);
-      });
-
-      const popupWithTrail = `${details}<br><span style="color:#64748b; font-size:11px;">Trail points recorded: ${trailPts.length}</span>` +
-        (trailPts.length >= 2 ? `<br><a href="#" onclick="focusBusTrail('${busKey.replace(/'/g, "\\'")}', ${lat}, ${lon}); return false;" style="color:#0284c7; font-weight:700;">${isFocused ? "Unhighlight Trail" : "Highlight Trail on Map"}</a>` : "");
-
       const marker = L.marker([lat, lon], { icon })
-        .bindPopup(popupWithTrail)
+        .bindPopup(details)
+        .on("click", () => selectBusForTrail(busKey))
+        .on("popupclose", () => {
+          if (selectedBusKey === busKey) clearSelectedTrail();
+        })
         .addTo(busLayer);
+
+      if (selectedBusKey === busKey) {
+        marker.openPopup();
+      }
 
       boardRows.push({
         delaySort: (delaySecs === null || delaySecs === undefined) ? -99999 : delaySecs,
@@ -643,9 +676,14 @@ HTML = """<!DOCTYPE html>
     try {
       const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
       cachedBuses = await res.json();
-      recordBusPositions(cachedBuses);
-      syncOperatorDropdown(cachedBuses);
+      if (selectedBusKey) {
+        try {
+          const tr = await fetch(`/trail?key=${encodeURIComponent(selectedBusKey)}`);
+          selectedBusTrail = await tr.json();
+        } catch (e) {}
+      }
       renderFilteredBuses();
+      if (selectedBusKey) drawSelectedTrail();
     } catch (e) {
       document.getElementById("status-pill").textContent = "Retrying feed...";
     }
@@ -723,10 +761,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             req = urllib.request.Request(f"https://bustimes.org/vehicles.json?{qs}", headers={"User-Agent": "Mozilla/5.0"})
             data = urllib.request.urlopen(req, timeout=15).read()
+            try:
+                record_vehicles_batch(json.loads(data.decode("utf-8")))
+            except Exception:
+                pass
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(data)
+        elif self.path.startswith("/trail"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            key = (qs.get("key") or [""])[0]
+            with TRAILS_LOCK:
+                pts = list(VEHICLE_TRAILS.get(key, []))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(pts).encode("utf-8"))
         elif self.path.startswith("/naptan"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             s, w, n, e = float(qs["s"][0]), float(qs["w"][0]), float(qs["n"][0]), float(qs["e"][0])
@@ -785,6 +836,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=load_official_naptan_stops, daemon=True).start()
+    threading.Thread(target=background_vehicle_tracker, daemon=True).start()
     port = int(os.environ.get("PORT", 5100))
     print(f"Cloud Web Server listening on 0.0.0.0:{port}", flush=True)
     with ThreadingHTTPServer(("0.0.0.0", port), Handler) as httpd:
