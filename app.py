@@ -214,6 +214,7 @@ HTML = """<!DOCTYPE html>
   </select>
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
   <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
+  <button class="btn" onclick="clearTrails()" title="Reset recorded bus paths">Clear Trails</button>
   <div class="divider"></div>
   <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
   <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
@@ -287,10 +288,11 @@ HTML = """<!DOCTYPE html>
   const trafficFlow = L.tileLayer("/traffic-tile/{z}/{x}/{y}.png", { opacity: 0.8, maxZoom: 19 });
 
   const busLayer = L.layerGroup();
+  const trailLayer = L.layerGroup();
   const stopLayer = L.layerGroup();
   const roadworksLayer = L.layerGroup();
 
-  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, stopLayer, busLayer, roadworksLayer] });
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, trailLayer, stopLayer, busLayer, roadworksLayer] });
 
   L.control.layers(
     {
@@ -301,6 +303,7 @@ HTML = """<!DOCTYPE html>
     },
     {
       "Live Buses": busLayer,
+      "Bus Breadcrumb Trails": trailLayer,
       "Official DfT NaPTAN Stops": stopLayer,
       "Roadworks & Closures": roadworksLayer,
       "Railway Lines (OpenRailwayMap)": railOverlay,
@@ -330,9 +333,12 @@ HTML = """<!DOCTYPE html>
   legend.addTo(map);
 
   let cachedBuses = [];
+  let busHistory = {};
+  let focusedBusKey = null;
   let delayedOnly = false;
   let autoRefreshEnabled = true;
   let refreshCountdown = 15;
+  const MAX_TRAIL_POINTS = 40;
 
   function jumpTo(lat, lon, zoom) { map.setView([lat, lon], zoom); }
 
@@ -381,6 +387,40 @@ HTML = """<!DOCTYPE html>
     const modal = document.getElementById("compliance-modal");
     modal.style.display = (modal.style.display === "block") ? "none" : "block";
   }
+  function getBusKey(bus) {
+    const v = bus.vehicle || {};
+    return String(v.id || v.reg || v.name || `${bus.service?.line_name || "?"}-${bus.destination || ""}`);
+  }
+
+  function recordBusPositions(buses) {
+    const nowLabel = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    buses.forEach(bus => {
+      if (!bus.coordinates) return;
+      const [lon, lat] = bus.coordinates;
+      const key = getBusKey(bus);
+      if (!busHistory[key]) busHistory[key] = [];
+      const pts = busHistory[key];
+      const last = pts[pts.length - 1];
+      if (!last || Math.abs(last.lat - lat) > 0.00003 || Math.abs(last.lon - lon) > 0.00003) {
+        pts.push({ lat, lon, time: nowLabel, delay: bus.delay });
+        if (pts.length > MAX_TRAIL_POINTS) pts.shift();
+      }
+    });
+  }
+
+  function clearTrails() {
+    busHistory = {};
+    focusedBusKey = null;
+    trailLayer.clearLayers();
+    renderFilteredBuses();
+  }
+
+  function focusBusTrail(key, lat, lon) {
+    focusedBusKey = (focusedBusKey === key) ? null : key;
+    map.setView([lat, lon], Math.max(map.getZoom(), 16));
+    renderFilteredBuses();
+  }
+
   function toggleFleetBoard() {
     const board = document.getElementById("fleet-board");
     const btn = document.getElementById("fleetBoardBtn");
@@ -470,6 +510,7 @@ HTML = """<!DOCTYPE html>
     const pill = document.getElementById("status-pill");
     const boardList = document.getElementById("fleet-board-list");
     busLayer.clearLayers();
+    trailLayer.clearLayers();
 
     let shown = 0;
     const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
@@ -539,8 +580,39 @@ HTML = """<!DOCTYPE html>
         `<a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lon}" target="_blank" style="color:#0284c7; font-weight:700;">Open Street View at Bus ↗</a>`
       ].filter(Boolean).join("<br>");
 
+      const busKey = getBusKey(bus);
+      const trailPts = busHistory[busKey] || [];
+      const trailColor = (delaySecs === null || delaySecs === undefined) ? "#64748b"
+        : (delaySecs < -59 ? "#f59e0b" : (delaySecs <= 359 ? "#16a34a" : (delaySecs <= 600 ? "#ea580c" : "#dc2626")));
+      const isFocused = focusedBusKey === busKey;
+
+      if (trailPts.length >= 2) {
+        const latlngs = trailPts.map(p => [p.lat, p.lon]);
+        L.polyline(latlngs, {
+          color: isFocused ? "#0284c7" : trailColor,
+          weight: isFocused ? 5 : 3,
+          opacity: isFocused ? 0.95 : 0.7,
+          dashArray: isFocused ? null : "6, 6"
+        }).addTo(trailLayer);
+      }
+
+      trailPts.slice(0, -1).forEach((pt, idx) => {
+        L.circleMarker([pt.lat, pt.lon], {
+          radius: isFocused ? 4 : 2.5,
+          color: "#ffffff",
+          weight: 1,
+          fillColor: isFocused ? "#0284c7" : trailColor,
+          fillOpacity: 0.85
+        })
+        .bindTooltip(`${line} (${fleet}) at ${pt.time}`, { direction: "top" })
+        .addTo(trailLayer);
+      });
+
+      const popupWithTrail = `${details}<br><span style="color:#64748b; font-size:11px;">Trail points recorded: ${trailPts.length}</span>` +
+        (trailPts.length >= 2 ? `<br><a href="#" onclick="focusBusTrail('${busKey.replace(/'/g, "\\'")}', ${lat}, ${lon}); return false;" style="color:#0284c7; font-weight:700;">${isFocused ? "Unhighlight Trail" : "Highlight Trail on Map"}</a>` : "");
+
       const marker = L.marker([lat, lon], { icon })
-        .bindPopup(details)
+        .bindPopup(popupWithTrail)
         .addTo(busLayer);
 
       boardRows.push({
@@ -571,6 +643,7 @@ HTML = """<!DOCTYPE html>
     try {
       const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
       cachedBuses = await res.json();
+      recordBusPositions(cachedBuses);
       syncOperatorDropdown(cachedBuses);
       renderFilteredBuses();
     } catch (e) {
