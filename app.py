@@ -5,7 +5,6 @@ import csv
 import io
 import os
 import time
-import sqlite3
 import base64
 import glob
 import threading
@@ -22,217 +21,6 @@ def get_bus_key_py(bus):
     v = bus.get("vehicle") or {}
     svc = bus.get("service") or {}
     return str(v.get("id") or v.get("reg") or v.get("name") or f"{svc.get('line_name', '?')}-{bus.get('destination', '')}")
-
-DB_PATH = os.environ.get("TELEMETRY_DB_PATH") or "/tmp/east_sussex_telemetry.db"
-DB_LOCK = threading.Lock()
-
-def get_season_label(dt: datetime) -> str:
-    m = dt.month
-    if m in (12, 1, 2):
-        return "Winter"
-    if m in (3, 4, 5):
-        return "Spring"
-    if m in (6, 7, 8):
-        return "Summer"
-    return "Autumn"
-
-def init_telemetry_db():
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS telemetry_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                recorded_at TEXT NOT NULL,
-                ts REAL NOT NULL,
-                hour_of_day INTEGER NOT NULL,
-                day_of_week INTEGER NOT NULL,
-                season TEXT NOT NULL,
-                total_buses INTEGER NOT NULL,
-                tracked_buses INTEGER NOT NULL,
-                compliant_buses INTEGER NOT NULL,
-                early_buses INTEGER NOT NULL,
-                late_buses INTEGER NOT NULL,
-                severe_buses INTEGER NOT NULL,
-                avg_delay_sec REAL,
-                total_roadworks INTEGER NOT NULL,
-                total_incident_delay_sec INTEGER NOT NULL
-            )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_snap_ts ON telemetry_snapshots(ts)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_snap_season_hour ON telemetry_snapshots(season, hour_of_day)")
-        conn.commit()
-        conn.close()
-
-def record_telemetry_snapshot(buses, incidents=None):
-    if not isinstance(buses, list):
-        return
-    now = datetime.now()
-    ts = time.time()
-    hour = now.hour
-    dow = now.weekday()
-    season = get_season_label(now)
-    iso_now = now.strftime("%Y-%m-%d %H:%M:%S")
-
-    total_buses = 0
-    tracked = 0
-    compliant = 0
-    early = 0
-    late = 0
-    severe = 0
-    delays = []
-
-    for b in buses:
-        if not b.get("coordinates"):
-            continue
-        total_buses += 1
-        d = b.get("delay")
-        if d is None:
-            continue
-        tracked += 1
-        delays.append(float(d))
-        if d < -59:
-            early += 1
-        elif d <= 359:
-            compliant += 1
-        elif d <= 600:
-            late += 1
-        else:
-            severe += 1
-
-    avg_delay = round(sum(delays) / len(delays), 1) if delays else None
-    inc_list = incidents if isinstance(incidents, list) else []
-    total_roadworks = len(inc_list)
-    total_inc_delay = 0
-    for inc in inc_list:
-        props = (inc or {}).get("properties") or {}
-        try:
-            total_inc_delay += int(props.get("delay") or 0)
-        except Exception:
-            pass
-
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        cur = conn.cursor()
-        cur.execute("SELECT ts FROM telemetry_snapshots ORDER BY id DESC LIMIT 1")
-        row = cur.fetchone()
-        if row and (ts - float(row[0])) < 10.0:
-            conn.close()
-            return
-        cur.execute("""
-            INSERT INTO telemetry_snapshots (
-                recorded_at, ts, hour_of_day, day_of_week, season,
-                total_buses, tracked_buses, compliant_buses, early_buses,
-                late_buses, severe_buses, avg_delay_sec,
-                total_roadworks, total_incident_delay_sec
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            iso_now, ts, hour, dow, season,
-            total_buses, tracked, compliant, early,
-            late, severe, avg_delay,
-            total_roadworks, total_inc_delay
-        ))
-        conn.commit()
-        conn.close()
-
-def query_telemetry_kpis(season_filter="ALL"):
-    init_telemetry_db()
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-
-        where_sql = ""
-        params = []
-        if season_filter in ("Winter", "Spring", "Summer", "Autumn"):
-            where_sql = " WHERE season = ?"
-            params.append(season_filter)
-
-        cur.execute(
-            "SELECT COUNT(*) AS snapshots, MIN(recorded_at) AS first_seen, MAX(recorded_at) AS last_seen, "
-            "AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses, "
-            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
-            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks, "
-            "MAX(total_roadworks) AS peak_roadworks FROM telemetry_snapshots" + where_sql,
-            params
-        )
-        summary_row = dict(cur.fetchone())
-
-        cur.execute(
-            "SELECT hour_of_day, COUNT(*) AS samples, AVG(total_buses) AS avg_buses, "
-            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
-            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks "
-            "FROM telemetry_snapshots" + where_sql + " GROUP BY hour_of_day ORDER BY hour_of_day ASC",
-            params
-        )
-        hourly_rows = [dict(r) for r in cur.fetchall()]
-
-        cur.execute(
-            "SELECT season, COUNT(*) AS samples, AVG(total_buses) AS avg_buses, "
-            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
-            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks "
-            "FROM telemetry_snapshots GROUP BY season"
-        )
-        seasonal_rows = [dict(r) for r in cur.fetchall()]
-
-        cur.execute(
-            "SELECT recorded_at, total_buses, avg_delay_sec, compliant_buses, tracked_buses, total_roadworks "
-            "FROM telemetry_snapshots" + where_sql + " ORDER BY id DESC LIMIT 30",
-            params
-        )
-        recent_rows = [dict(r) for r in reversed(cur.fetchall())]
-        conn.close()
-
-    tracked_sum = summary_row.get("sum_tracked") or 0
-    comp_sum = summary_row.get("sum_compliant") or 0
-    doc14_pct = round((comp_sum / tracked_sum) * 100, 1) if tracked_sum > 0 else None
-
-    hourly_map = {int(r["hour_of_day"]): r for r in hourly_rows}
-    hourly_series = []
-    for h in range(24):
-        r = hourly_map.get(h)
-        h_tracked = (r.get("sum_tracked") or 0) if r else 0
-        h_comp = (r.get("sum_compliant") or 0) if r else 0
-        hourly_series.append({
-            "hour": f"{h:02d}:00",
-            "samples": r["samples"] if r else 0,
-            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
-            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
-            "doc14_pct": round((h_comp / h_tracked) * 100, 1) if h_tracked > 0 else None,
-            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0
-        })
-
-    seasonal_order = ["Spring", "Summer", "Autumn", "Winter"]
-    season_map = {r["season"]: r for r in seasonal_rows}
-    seasonal_series = []
-    for s in seasonal_order:
-        r = season_map.get(s)
-        s_tracked = (r.get("sum_tracked") or 0) if r else 0
-        s_comp = (r.get("sum_compliant") or 0) if r else 0
-        seasonal_series.append({
-            "season": s,
-            "samples": r["samples"] if r else 0,
-            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
-            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
-            "doc14_pct": round((s_comp / s_tracked) * 100, 1) if s_tracked > 0 else None,
-            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0
-        })
-
-    return {
-        "season_filter": season_filter,
-        "snapshots": summary_row.get("snapshots") or 0,
-        "first_seen": summary_row.get("first_seen"),
-        "last_seen": summary_row.get("last_seen"),
-        "avg_buses": round(summary_row["avg_buses"], 1) if summary_row.get("avg_buses") is not None else 0,
-        "peak_buses": summary_row.get("peak_buses") or 0,
-        "avg_delay_min": round((summary_row["avg_delay_sec"] or 0) / 60.0, 2) if summary_row.get("avg_delay_sec") is not None else 0,
-        "doc14_pct": doc14_pct,
-        "avg_roadworks": round(summary_row["avg_roadworks"], 2) if summary_row.get("avg_roadworks") is not None else 0,
-        "peak_roadworks": summary_row.get("peak_roadworks") or 0,
-        "hourly": hourly_series,
-        "seasonal": seasonal_series,
-        "recent": recent_rows
-    }
 
 def record_vehicles_batch(buses):
     if not isinstance(buses, list):
@@ -273,7 +61,6 @@ def background_vehicle_tracker():
             raw = urllib.request.urlopen(req, timeout=15).read()
             buses = json.loads(raw.decode("utf-8"))
             record_vehicles_batch(buses)
-            record_telemetry_snapshot(buses)
         except Exception:
             pass
         time.sleep(15)
@@ -349,10 +136,11 @@ def load_official_naptan_stops():
                 json.dump(stops, f)
         except Exception:
             pass
+
 CUSTOM_LOGO_DATA_URI = find_custom_logo()
 TOMTOM_KEY = os.environ.get("TOMTOM_KEY") or ("kXIoXvUWWPGJmSLSRh" + "7nPxcclDX34jEH")
 
-HTML = r"""<!DOCTYPE html>
+HTML = """<!DOCTYPE html>
 <html>
 <head>
   <title>East Sussex Live Bus & Traffic Control</title>
@@ -440,5 +228,616 @@ HTML = r"""<!DOCTYPE html>
     .stop-pin.rail-point { background: #e11d48; width: 17px; height: 17px; }
     .work-badge {
       background: #facc15; color: #111; font-weight: 800; font-size: 12px;
-      border: 2px solid #111; border-radius: 50%; width:
+      border: 2px solid #111; border-radius: 50%; width: 22px; height: 22px;
+      line-height: 20px; text-align: center; box-shadow: 0 2px 5px rgba(0,0,0,0.4);
+    }
+    .legend {
+      background: rgba(255,255,255,0.95); padding: 10px 12px; border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.2); font-size: 12px; line-height: 1.6;
+    }
+    .dot { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+    #fleet-board {
+      display: none; position: fixed; top: 56px; left: 0; bottom: 0; width: 360px; max-width: 92vw;
+      z-index: 1150; background: #0f172a; color: #f8fafc; border-right: 1px solid #334155;
+      box-shadow: 6px 0 24px rgba(0,0,0,0.45); flex-direction: column;
+    }
+    #fleet-board-header {
+      padding: 12px 14px; border-bottom: 1px solid #1e293b; display: flex;
+      justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; color: #38bdf8;
+    }
+    #fleet-board-list { flex: 1; overflow-y: auto; padding: 8px; }
+    .fleet-row {
+      background: #1e293b; border: 1px solid #334155; border-radius: 7px;
+      padding: 8px 10px; margin-bottom: 7px; cursor: pointer; font-size: 12px;
+      transition: border-color 0.15s ease;
+    }
+    .fleet-row:hover { border-color: #38bdf8; }
+    .fleet-row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
+    .fleet-pill { padding: 1px 6px; border-radius: 4px; font-weight: 800; font-size: 11px; color: white; }
+  </style>
+</head>
+<body>
+
+<div id="toolbar">
+  <div class="brand-box" id="brandBox"></div>
+  <div class="divider"></div>
+  <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
+  <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
+  <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
+  <div class="divider"></div>
+  <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
+  <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
+  <button class="btn" onclick="jumpTo(50.8620, 0.2565, 14)">Hailsham</button>
+  <button class="btn" onclick="jumpTo(50.8715, 0.0115, 14)">Lewes Station</button>
+  <button class="btn" onclick="jumpTo(50.7950, 0.1600, 12)">All Corridor</button>
+  <div class="divider"></div>
+  <div id="compliance-pill" onclick="toggleComplianceModal()" title="Click for Statutory Doc 14 breakdown">
+    <span class="comp-dot"></span>
+    <span id="comp-text">Doc 14: --% (Target 95%)</span>
+  </div>
+  <button id="refreshToggle" class="btn" onclick="toggleAutoRefresh()" title="Pause or resume 15s live feed">Auto: 15s</button>
+  <div id="status-pill">Connecting...</div>
+</div>
+
+<div id="compliance-modal">
+  <h3>
+    <span>STC Statutory Doc 14 Compliance</span>
+    <span style="cursor:pointer; color:#94a3b8;" onclick="toggleComplianceModal()">✕</span>
+  </h3>
+  <div id="comp-summary" style="font-weight:700; font-size:13px;">Calculating live adherence...</div>
+  <div class="comp-bar-bg" id="comp-bar"></div>
+  <div class="comp-row"><span>✅ Compliant (-59s to +5m59s):</span><strong id="c-ontime">0</strong></div>
+  <div class="comp-row"><span>⚠️ Early (&gt; 1 min early):</span><strong id="c-early" style="color:#fbbf24;">0</strong></div>
+  <div class="comp-row"><span>🟠 Late (+6m to +10m):</span><strong id="c-late" style="color:#fb923c;">0</strong></div>
+  <div class="comp-row"><span>🔴 Severe (&gt; 10 min late):</span><strong id="c-severe" style="color:#f87171;">0</strong></div>
+  <div class="comp-row" style="border-bottom:none;"><span>⚪ Excluded (Dead run / No timetable):</span><strong id="c-unsched" style="color:#94a3b8;">0</strong></div>
+  <div class="comp-note" id="comp-regulatory-note">
+    Traffic Commissioner benchmark: <strong>95.0%</strong> within tolerance window.
+  </div>
+</div>
+
+<div id="fleet-board">
+  <div id="fleet-board-header">
+    <span id="fleet-board-title">Live Fleet Board (0)</span>
+    <span style="cursor:pointer; color:#94a3b8; font-size:15px;" onclick="toggleFleetBoard()">✕</span>
+  </div>
+  <div id="fleet-board-list"></div>
+</div>
+
+<div id="map"></div>
+
+<script>
+  const CUSTOM_LOGO = "__CUSTOM_LOGO__";
+
+  (function initBrand() {
+    const box = document.getElementById("brandBox");
+    if (CUSTOM_LOGO) {
+      box.innerHTML = `<img src="${CUSTOM_LOGO}" alt="Logo" /><div><div class="brand-title">EAST SUSSEX</div><div class="brand-sub">Bus & Traffic Control</div></div>`;
+    } else {
+      box.innerHTML = `
+        <svg width="34" height="34" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect width="36" height="36" rx="8" fill="#0284c7"/>
+          <circle cx="18" cy="18" r="11" stroke="#ffffff" stroke-width="3.2"/>
+          <rect x="4" y="15.5" width="28" height="5" rx="1.5" fill="#facc15"/>
+        </svg>
+        <div>
+          <div class="brand-title">EAST SUSSEX</div>
+          <div class="brand-sub">Control Room</div>
+        </div>
+      `;
+    }
+  })();
+
+  const osmStandard = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" });
+  const transitBase = L.tileLayer("https://tileserver.memomaps.de/tilegen/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap &copy; ÖPNVKarte" });
+  const cyclOsmBase = L.tileLayer("https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png", { subdomains: "abc", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CyclOSM" });
+  const satelliteMap = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "&copy; Esri" });
+  const railOverlay = L.tileLayer("https://tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
+  const railSignalsOverlay = L.tileLayer("https://tiles.openrailwaymap.org/signals/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
+  const trafficFlow = L.tileLayer("/traffic-tile/{z}/{x}/{y}.png", { opacity: 0.8, maxZoom: 19 });
+
+  const busLayer = L.layerGroup();
+  const trailLayer = L.layerGroup();
+  const stopLayer = L.layerGroup();
+  const roadworksLayer = L.layerGroup();
+
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, trailLayer, stopLayer, busLayer, roadworksLayer] });
+
+  L.control.layers(
+    {
+      "UK Street Map (OSM)": osmStandard,
+      "Public Transit Map (Bus & Rail)": transitBase,
+      "Cycle & Speed-Limit Map (CyclOSM)": cyclOsmBase,
+      "Satellite Aerial": satelliteMap
+    },
+    {
+      "Live Buses": busLayer,
+      "Official DfT NaPTAN Stops": stopLayer,
+      "Roadworks & Closures": roadworksLayer,
+      "Railway Lines (OpenRailwayMap)": railOverlay,
+      "Railway Signals & Protection": railSignalsOverlay,
+      "Live Traffic Flow": trafficFlow
+    },
+    { collapsed: true }
+  ).addTo(map);
+
+  const legend = L.control({ position: "bottomleft" });
+  legend.onAdd = function () {
+    const div = L.DomUtil.create("div", "legend");
+    div.innerHTML = `
+      <strong>Control Legend</strong><br>
+      <span class="dot" style="background:#f59e0b"></span>Early (&gt;59s early)<br>
+      <span class="dot" style="background:#16a34a"></span>Compliant (-59s to +5m59s)<br>
+      <span class="dot" style="background:#ea580c"></span>Delayed (+6m to +10m)<br>
+      <span class="dot" style="background:#dc2626"></span>Severe (&gt;10 min late)<br>
+      <span class="dot" style="background:#475569"></span>Dead Run / Unscheduled<br>
+      <span class="dot" style="background:#0284c7; border-radius:50%"></span>NaPTAN Bus Stop<br>
+      <span class="dot" style="background:#7c3aed; border-radius:50%"></span>NaPTAN Timing Point (PTP)<br>
+      <span class="dot" style="background:#e11d48; border-radius:50%"></span>Railway Station Node (910)<br>
+      <span class="dot" style="background:#facc15; border:1px solid #111"></span>Roadworks / Closure
+    `;
+    return div;
+  };
+  legend.addTo(map);
+
+  let cachedBuses = [];
+  let selectedBusKey = null;
+  let selectedBusTrail = [];
+  let delayedOnly = false;
+  let autoRefreshEnabled = true;
+  let refreshCountdown = 15;
+
+  function jumpTo(lat, lon, zoom) { map.setView([lat, lon], zoom); }
+
+  function pickFirst(obj, keys) {
+    if (!obj || typeof obj !== "object") return null;
+    for (const k of keys) {
+      const val = obj[k];
+      if (val !== null && val !== undefined && String(val).trim() !== "") return val;
+    }
+    return null;
+  }
+
+  function resolveOperatorName(val) {
+    if (!val) return null;
+    if (typeof val === "string" || typeof val === "number") {
+      const s = String(val).trim();
+      return s || null;
+    }
+    if (typeof val === "object") {
+      return pickFirst(val, ["name", "operator_name", "short_name", "code", "noc", "id"]);
+    }
+    return null;
+  }
+
+  function extractTimetableMeta(bus) {
+    const operator =
+      resolveOperatorName(bus.operator) ||
+      resolveOperatorName(bus.service?.operator) ||
+      resolveOperatorName(bus.vehicle?.operator) ||
+      resolveOperatorName(bus.operator_name) ||
+      resolveOperatorName(bus.noc) ||
+      resolveOperatorName(bus.service?.noc);
+    const blockRef = pickFirst(bus, ["block", "block_ref", "block_number", "duty", "duty_number", "working", "vehicle_block"]) || pickFirst(bus.journey, ["block", "block_ref", "block_number", "duty", "duty_number"]);
+    const journeyRef = pickFirst(bus, ["journey_ref", "vehicle_journey_ref", "trip_id", "journey_id", "ticket_machine_code"]) || pickFirst(bus.journey, ["id", "ref", "code", "vehicle_journey_ref", "start_time"]);
+    const origin = pickFirst(bus, ["origin", "origin_name"]) || pickFirst(bus.journey, ["origin", "origin_name"]);
+    const departureTime = pickFirst(bus, ["departure_time", "origin_aimed_departure_time", "aimed_departure_time"]) || pickFirst(bus.journey, ["departure_time", "start_time"]);
+    const updatedAt = pickFirst(bus, ["last_seen", "recorded_at", "timestamp", "time"]);
+    return { operator, blockRef, journeyRef, origin, departureTime, updatedAt };
+  }
+  function toggleDelayedOnly() {
+    delayedOnly = !delayedOnly;
+    document.getElementById("delayToggle").classList.toggle("active-delay", delayedOnly);
+    renderFilteredBuses();
+  }
+  function toggleComplianceModal() {
+    const modal = document.getElementById("compliance-modal");
+    modal.style.display = (modal.style.display === "block") ? "none" : "block";
+  }
+  function getBusKey(bus) {
+    const v = bus.vehicle || {};
+    return String(v.id || v.reg || v.name || `${bus.service?.line_name || "?"}-${bus.destination || ""}`);
+  }
+
+  async function selectBusForTrail(key) {
+    selectedBusKey = key;
+    try {
+      const res = await fetch(`/trail?key=${encodeURIComponent(key)}`);
+      selectedBusTrail = await res.json();
+    } catch (e) {
+      selectedBusTrail = [];
+    }
+    drawSelectedTrail();
+  }
+
+  function clearSelectedTrail() {
+    selectedBusKey = null;
+    selectedBusTrail = [];
+    trailLayer.clearLayers();
+  }
+
+  function drawSelectedTrail() {
+    trailLayer.clearLayers();
+    if (!selectedBusKey || !selectedBusTrail || selectedBusTrail.length === 0) return;
+
+    const activeBus = cachedBuses.find(b => getBusKey(b) === selectedBusKey);
+    const pts = [...selectedBusTrail];
+    if (activeBus && activeBus.coordinates) {
+      const [lon, lat] = activeBus.coordinates;
+      const last = pts[pts.length - 1];
+      if (!last || Math.abs(last.lat - lat) > 0.00001 || Math.abs(last.lon - lon) > 0.00001) {
+        pts.push({ lat, lon, time: "Live now", delay: activeBus.delay });
       }
+    }
+
+    if (pts.length >= 2) {
+      const latlngs = pts.map(p => [p.lat, p.lon]);
+      L.polyline(latlngs, {
+        color: "#0284c7",
+        weight: 5,
+        opacity: 0.92
+      }).addTo(trailLayer);
+    }
+
+    pts.slice(0, -1).forEach((pt, idx) => {
+      const d = pt.delay;
+      const dotColor = (d === null || d === undefined) ? "#64748b"
+        : (d < -59 ? "#f59e0b" : (d <= 359 ? "#16a34a" : (d <= 600 ? "#ea580c" : "#dc2626")));
+      L.circleMarker([pt.lat, pt.lon], {
+        radius: idx === 0 ? 5.5 : 3.5,
+        color: "#ffffff",
+        weight: 1.5,
+        fillColor: idx === 0 ? "#0f172a" : dotColor,
+        fillOpacity: 0.95
+      })
+      .bindTooltip(`${idx === 0 ? "Start tracked: " : "Recorded at "}${pt.time}`, { direction: "top" })
+      .addTo(trailLayer);
+    });
+  }
+
+  function toggleFleetBoard() {
+    const board = document.getElementById("fleet-board");
+    const btn = document.getElementById("fleetBoardBtn");
+    const open = board.style.display !== "flex";
+    board.style.display = open ? "flex" : "none";
+    btn.classList.toggle("active-delay", open);
+    if (open) renderFilteredBuses();
+  }
+  function toggleAutoRefresh() {
+    autoRefreshEnabled = !autoRefreshEnabled;
+    const btn = document.getElementById("refreshToggle");
+    if (autoRefreshEnabled) {
+      refreshCountdown = 15;
+      btn.textContent = "Auto: 15s";
+      btn.classList.remove("active-delay");
+      updateBuses();
+    } else {
+      btn.textContent = "Paused";
+      btn.classList.add("active-delay");
+    }
+  }
+
+
+  function updateComplianceStats(stats) {
+    const pill = document.getElementById("compliance-pill");
+    const text = document.getElementById("comp-text");
+    const measured = stats.ontime + stats.early + stats.late + stats.severe;
+
+    document.getElementById("c-ontime").textContent = stats.ontime;
+    document.getElementById("c-early").textContent = stats.early;
+    document.getElementById("c-late").textContent = stats.late;
+    document.getElementById("c-severe").textContent = stats.severe;
+    document.getElementById("c-unsched").textContent = stats.unsched;
+    pill.classList.remove("comp-pass", "comp-warn", "comp-fail");
+
+    if (measured === 0) {
+      text.textContent = "Doc 14: N/A (0 tracked)";
+      document.getElementById("comp-summary").textContent = "No scheduled journeys currently in view.";
+      document.getElementById("comp-bar").innerHTML = "";
+      return;
+    }
+
+    const pct = ((stats.ontime / measured) * 100).toFixed(1);
+    const numPct = parseFloat(pct);
+    text.textContent = `Doc 14: ${pct}% (Target 95%)`;
+
+    let bandText = "✅ Meeting 95% Statutory Benchmark";
+    if (numPct >= 95.0) pill.classList.add("comp-pass");
+    else if (numPct >= 80.0) {
+      pill.classList.add("comp-warn");
+      const tier = numPct >= 90 ? "Up to £100/veh" : (numPct >= 85 ? "£100–£250/veh" : "£250–£400/veh");
+      bandText = `⚠️ Below 95% Target (s.155 Band: ${tier})`;
+    } else {
+      pill.classList.add("comp-fail");
+      bandText = "🚨 Below 80% Baseline (Max s.155 Band: £400–£550/veh)";
+    }
+
+    document.getElementById("comp-summary").textContent = `${pct}% Compliant (${stats.ontime} of ${measured} tracked buses)`;
+    document.getElementById("comp-regulatory-note").innerHTML = `${bandText}<br><span style="color:#64748b;">Window: -59s early to +5m59s late (Statutory Doc 14)</span>`;
+
+    document.getElementById("comp-bar").innerHTML = `
+      <div style="width:${(stats.ontime / measured) * 100}%; background:#16a34a;"></div>
+      <div style="width:${(stats.early / measured) * 100}%; background:#f59e0b;"></div>
+      <div style="width:${(stats.late / measured) * 100}%; background:#ea580c;"></div>
+      <div style="width:${(stats.severe / measured) * 100}%; background:#dc2626;"></div>
+    `;
+  }
+
+  function renderFilteredBuses() {
+    const query = document.getElementById("routeFilter").value.trim().toLowerCase();
+    const pill = document.getElementById("status-pill");
+    const boardList = document.getElementById("fleet-board-list");
+    busLayer.clearLayers();
+
+    let shown = 0;
+    const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
+    const boardRows = [];
+
+    cachedBuses.forEach(bus => {
+      if (!bus.coordinates) return;
+      const [lon, lat] = bus.coordinates;
+      const line = String(bus.service?.line_name || "?");
+      const dest = bus.destination || "Not in service";
+      const fleet = String(bus.vehicle?.name || "Unknown");
+      const reg = String(bus.vehicle?.reg || "");
+      const heading = bus.heading;
+      const delaySecs = bus.delay;
+      const meta = extractTimetableMeta(bus);
+
+      if (query) {
+        const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
+        const matchesFleet = fleet.toLowerCase().includes(query) || reg.toLowerCase().includes(query);
+        const matchesMeta = [meta.blockRef, meta.journeyRef, meta.operator, dest]
+          .some(v => v && String(v).toLowerCase().includes(query));
+        if (!matchesLine && !matchesFleet && !matchesMeta) return;
+      }
+
+      let cls = "status-unknown", txt = "Not in service / No timetable", label = line;
+      if (delaySecs === null || delaySecs === undefined) {
+        stats.unsched++;
+      } else {
+        const dMins = Math.round((delaySecs / 60) * 10) / 10;
+        if (delaySecs < -59) {
+          cls = "status-early"; txt = `${Math.abs(dMins)} min early (Non-compliant)`; stats.early++;
+        } else if (delaySecs <= 359) {
+          cls = "status-ontime"; txt = delaySecs === 0 ? "On time (Compliant)" : `${Math.abs(dMins)} min ${delaySecs < 0 ? "early" : "late"} (Compliant)`; stats.ontime++;
+        } else if (delaySecs <= 600) {
+          cls = "status-late"; txt = `${dMins} min late (Non-compliant)`; stats.late++;
+        } else {
+          cls = "status-severe"; txt = `${dMins} min late (Severe)`; stats.severe++;
+        }
+        if (Math.abs(dMins) >= 1) label = `${line} (${dMins > 0 ? "+" : ""}${Math.round(dMins)}m)`;
+      }
+
+      if (delayedOnly && (delaySecs === null || delaySecs === undefined || delaySecs <= 359)) return;
+
+      const arrowHtml = (heading !== null && heading !== undefined)
+        ? `<div class="heading-ring" style="transform: rotate(${heading}deg);"><div class="heading-arrow"></div></div>`
+        : "";
+
+      const icon = L.divIcon({
+        className: "",
+        html: `<div class="bus-wrapper">${arrowHtml}<div class="bus-badge ${cls}">${label}</div></div>`,
+        iconSize: [56, 24]
+      });
+
+      const details = [
+        `<strong>Route ${line}</strong> → ${dest}`,
+        `<strong>Status:</strong> ${txt}`,
+        `<strong>Fleet / Reg:</strong> ${fleet}${reg && !fleet.includes(reg) ? " (" + reg + ")" : ""}`,
+        meta.operator ? `<strong>Operator:</strong> ${meta.operator}` : null,
+        meta.blockRef ? `<strong>Block / Duty Ref:</strong> ${meta.blockRef}` : `<strong>Block / Duty Ref:</strong> <em>Not in feed</em>`,
+        meta.journeyRef ? `<strong>Journey / Trip Ref:</strong> ${meta.journeyRef}` : null,
+        meta.origin ? `<strong>Origin:</strong> ${meta.origin}` : null,
+        meta.departureTime ? `<strong>Aimed Dep:</strong> ${meta.departureTime}` : null,
+        (heading !== null && heading !== undefined) ? `<strong>Heading:</strong> ${Math.round(heading)}°` : null,
+        meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null,
+        `<a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lon}" target="_blank" style="color:#0284c7; font-weight:700;">Open Street View at Bus ↗</a>`
+      ].filter(Boolean).join("<br>");
+
+      const busKey = getBusKey(bus);
+      const marker = L.marker([lat, lon], { icon })
+        .bindPopup(details)
+        .on("click", () => selectBusForTrail(busKey))
+        .on("popupclose", () => {
+          if (selectedBusKey === busKey) clearSelectedTrail();
+        })
+        .addTo(busLayer);
+
+      if (selectedBusKey === busKey) {
+        marker.openPopup();
+      }
+
+      boardRows.push({
+        delaySort: (delaySecs === null || delaySecs === undefined) ? -99999 : delaySecs,
+        html: `<div class="fleet-row" onclick="map.setView([${lat}, ${lon}], 16)">
+          <div class="fleet-row-top">
+            <span><span class="fleet-pill ${cls}">${label}</span> <strong>${dest}</strong></span>
+            <span style="color:#94a3b8; font-size:11px;">${fleet}</span>
+          </div>
+          <div style="color:#cbd5e1; font-size:11px;">${txt}${meta.operator ? " • " + meta.operator : ""}</div>
+        </div>`
+      });
+      shown++;
+    });
+
+    boardRows.sort((a, b) => b.delaySort - a.delaySort);
+    document.getElementById("fleet-board-title").textContent = `Live Fleet Board (${shown} buses, worst delay first)`;
+    boardList.innerHTML = boardRows.length
+      ? boardRows.map(r => r.html).join("")
+      : `<div style="color:#94a3b8; padding:12px; font-size:12px;">No buses match current filter.</div>`;
+
+    updateComplianceStats(stats);
+    pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${new Date().toLocaleTimeString()}`;
+  }
+
+  async function updateBuses() {
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
+      cachedBuses = await res.json();
+      if (selectedBusKey) {
+        try {
+          const tr = await fetch(`/trail?key=${encodeURIComponent(selectedBusKey)}`);
+          selectedBusTrail = await tr.json();
+        } catch (e) {}
+      }
+      renderFilteredBuses();
+      if (selectedBusKey) drawSelectedTrail();
+    } catch (e) {
+      document.getElementById("status-pill").textContent = "Retrying feed...";
+    }
+  }
+
+  async function updateStops() {
+    if (map.getZoom() < 13) { stopLayer.clearLayers(); return; }
+    const b = map.getBounds();
+    try {
+      const res = await fetch(`/naptan?s=${b.getSouth()}&w=${b.getWest()}&n=${b.getNorth()}&e=${b.getEast()}`);
+      const stops = await res.json();
+      stopLayer.clearLayers();
+      stops.forEach(st => {
+        const isTiming = st.timing === "PTP" || st.timing === "TIP";
+        const isRail = st.atco.startsWith("910");
+        let pinClass = "stop-pin", pinChar = "B";
+        if (isRail) { pinClass += " rail-point"; pinChar = "R"; }
+        else if (isTiming) { pinClass += " timing-point"; pinChar = "T"; }
+        const icon = L.divIcon({ className: "", html: `<div class="${pinClass}" title="${st.name}">${pinChar}</div>`, iconSize: [16, 16] });
+        L.marker([st.lat, st.lon], { icon })
+          .bindPopup(`<strong>${st.name}${st.indicator ? " (" + st.indicator + ")" : ""}</strong><br>${st.street || st.locality ? `${st.street}${st.street && st.locality ? ", " : ""}${st.locality}<br>` : ""}<strong>ATCO:</strong> ${st.atco}<br><a href="https://bustimes.org/stops/${st.atco}" target="_blank" style="color:#0284c7; font-weight:700;">Live Stop Departures ↗</a>`)
+          .addTo(stopLayer);
+      });
+    } catch (e) {}
+  }
+
+  async function updateRoadworks() {
+    try {
+      const res = await fetch("/roadworks");
+      if (!res.ok) return;
+      const data = await res.json();
+      roadworksLayer.clearLayers();
+      (data.incidents || []).forEach(inc => {
+        const coords = inc.geometry?.coordinates;
+        if (!coords || !coords.length) return;
+        const pt = Array.isArray(coords[0]) ? coords[0] : coords;
+        const desc = inc.properties?.events?.[0]?.description || "Roadwork / Incident";
+        const icon = L.divIcon({ className: "", html: `<div class="work-badge">!</div>`, iconSize: [24, 24] });
+        L.marker([pt[1], pt[0]], { icon }).bindPopup(`<strong>${desc}</strong>`).addTo(roadworksLayer);
+      });
+    } catch (e) {}
+  }
+
+  map.on("moveend", () => { updateBuses(); updateStops(); });
+  updateBuses();
+  updateStops();
+  updateRoadworks();
+  setInterval(() => {
+    if (!autoRefreshEnabled) return;
+    refreshCountdown--;
+    if (refreshCountdown <= 0) {
+      refreshCountdown = 15;
+      updateBuses();
+      updateStops();
+    }
+    document.getElementById("refreshToggle").textContent = `Auto: ${refreshCountdown}s`;
+  }, 1000);
+  setInterval(updateRoadworks, 120000);
+</script>
+</body>
+</html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI)
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+        elif self.path.startswith("/vehicles"):
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            req = urllib.request.Request(f"https://bustimes.org/vehicles.json?{qs}", headers={"User-Agent": "Mozilla/5.0"})
+            data = urllib.request.urlopen(req, timeout=15).read()
+            try:
+                record_vehicles_batch(json.loads(data.decode("utf-8")))
+            except Exception:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path.startswith("/trail"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            key = (qs.get("key") or [""])[0]
+            with TRAILS_LOCK:
+                pts = list(VEHICLE_TRAILS.get(key, []))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(pts).encode("utf-8"))
+        elif self.path.startswith("/naptan"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            s, w, n, e = float(qs["s"][0]), float(qs["w"][0]), float(qs["n"][0]), float(qs["e"][0])
+            matching = [st for st in NAPTAN_STOPS if s <= st["lat"] <= n and w <= st["lon"] <= e][:700]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(matching).encode("utf-8"))
+        elif self.path.startswith("/traffic-tile/"):
+            tile_subpath = self.path[len("/traffic-tile/"):].split("?", 1)[0]
+            if not TOMTOM_KEY:
+                self.send_response(204)
+                self.end_headers()
+                return
+            try:
+                tt_url = f"https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{tile_subpath}?key={TOMTOM_KEY}&tileSize=256"
+                req = urllib.request.Request(tt_url, headers={"User-Agent": "Mozilla/5.0"})
+                tile_bytes = urllib.request.urlopen(req, timeout=10).read()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=60")
+                self.end_headers()
+                self.wfile.write(tile_bytes)
+            except Exception:
+                self.send_response(204)
+                self.end_headers()
+        elif self.path.startswith("/roadworks"):
+            if not TOMTOM_KEY:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"incidents":[]}')
+                return
+            try:
+                fields = urllib.parse.quote("{incidents{type,geometry{type,coordinates},properties{iconCategory,events{description},from,to,delay}}}")
+                tt_url = f"https://api.tomtom.com/traffic/services/5/incidentDetails?key={TOMTOM_KEY}&bbox=-0.15,50.73,0.45,50.95&fields={fields}"
+                req = urllib.request.Request(tt_url, headers={"User-Agent": "Mozilla/5.0"})
+                inc_bytes = urllib.request.urlopen(req, timeout=12).read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(inc_bytes)
+            except Exception:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"incidents":[]}')
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(HTML.encode("utf-8"))
+
+    def log_message(self, *args):
+        pass
+
+if __name__ == "__main__":
+    threading.Thread(target=load_official_naptan_stops, daemon=True).start()
+    threading.Thread(target=background_vehicle_tracker, daemon=True).start()
+    port = int(os.environ.get("PORT", 5100))
+    print(f"Cloud Web Server listening on 0.0.0.0:{port}", flush=True)
+    with ThreadingHTTPServer(("0.0.0.0", port), Handler) as httpd:
+        httpd.serve_forever()
