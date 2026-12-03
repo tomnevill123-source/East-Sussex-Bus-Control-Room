@@ -1,214 +1,232 @@
-# save as patch_kpis.py and run: python3 patch_kpis.py
-import ast
+name: Patch KPIs into app.py
 
-with open("app.py", "r", encoding="utf-8") as f:
-    code = f.read()
+on:
+  workflow_dispatch: {}
 
-if "def query_telemetry_kpis" not in code:
-    code = code.replace(
-        "import time\n",
-        "import time\nimport sqlite3\n",
-        1,
-    )
-    telemetry_block = '''
-DB_PATH = os.environ.get("TELEMETRY_DB_PATH") or "/tmp/east_sussex_telemetry.db"
-DB_LOCK = threading.Lock()
+permissions:
+  contents: write
 
-def get_season_label(dt: datetime) -> str:
-    m = dt.month
-    if m in (12, 1, 2):
-        return "Winter"
-    if m in (3, 4, 5):
-        return "Spring"
-    if m in (6, 7, 8):
-        return "Summer"
-    return "Autumn"
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply KPI and seasonal telemetry patch to app.py
+        run: |
+          python3 - <<'EOF'
+          import ast
 
-def init_telemetry_db():
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS telemetry_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                recorded_at TEXT NOT NULL,
-                ts REAL NOT NULL,
-                hour_of_day INTEGER NOT NULL,
-                day_of_week INTEGER NOT NULL,
-                season TEXT NOT NULL,
-                total_buses INTEGER NOT NULL,
-                tracked_buses INTEGER NOT NULL,
-                compliant_buses INTEGER NOT NULL,
-                early_buses INTEGER NOT NULL,
-                late_buses INTEGER NOT NULL,
-                severe_buses INTEGER NOT NULL,
-                avg_delay_sec REAL,
-                total_roadworks INTEGER NOT NULL,
-                total_incident_delay_sec INTEGER NOT NULL
-            )
-        """)
-        conn.commit()
-        conn.close()
+          with open("app.py", "r", encoding="utf-8") as f:
+              code = f.read()
 
-def record_telemetry_snapshot(buses, incidents=None):
-    if not isinstance(buses, list):
-        return
-    now = datetime.now()
-    ts = time.time()
-    delays = [float(b["delay"]) for b in buses if b.get("coordinates") and b.get("delay") is not None]
-    compliant = sum(1 for d in delays if -59 <= d <= 359)
-    early = sum(1 for d in delays if d < -59)
-    late = sum(1 for d in delays if 359 < d <= 600)
-    severe = sum(1 for d in delays if d > 600)
-    total_buses = sum(1 for b in buses if b.get("coordinates"))
-    avg_delay = round(sum(delays) / len(delays), 1) if delays else None
-    inc_list = incidents if isinstance(incidents, list) else []
-    inc_delay = sum(int((i.get("properties") or {}).get("delay") or 0) for i in inc_list)
+          if "def query_telemetry_kpis" not in code:
+              code = code.replace("import time\n", "import time\nimport sqlite3\n", 1)
+              block = '''
+          DB_PATH = os.environ.get("TELEMETRY_DB_PATH") or "/tmp/east_sussex_telemetry.db"
+          DB_LOCK = threading.Lock()
 
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        cur = conn.cursor()
-        cur.execute("SELECT ts FROM telemetry_snapshots ORDER BY id DESC LIMIT 1")
-        last = cur.fetchone()
-        if last and (ts - float(last[0])) < 10.0:
-            conn.close()
-            return
-        cur.execute("""
-            INSERT INTO telemetry_snapshots (
-                recorded_at, ts, hour_of_day, day_of_week, season,
-                total_buses, tracked_buses, compliant_buses, early_buses,
-                late_buses, severe_buses, avg_delay_sec,
-                total_roadworks, total_incident_delay_sec
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            now.strftime("%Y-%m-%d %H:%M:%S"), ts, now.hour, now.weekday(),
-            get_season_label(now), total_buses, len(delays), compliant,
-            early, late, severe, avg_delay, len(inc_list), inc_delay
-        ))
-        conn.commit()
-        conn.close()
+          def get_season_label(dt: datetime) -> str:
+              m = dt.month
+              if m in (12, 1, 2):
+                  return "Winter"
+              if m in (3, 4, 5):
+                  return "Spring"
+              if m in (6, 7, 8):
+                  return "Summer"
+              return "Autumn"
 
-def query_telemetry_kpis(season_filter="ALL"):
-    init_telemetry_db()
-    where_sql = " WHERE season = ?" if season_filter in ("Winter", "Spring", "Summer", "Autumn") else ""
-    params = [season_filter] if where_sql else []
-    with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute(f"""
-            SELECT COUNT(*) AS snapshots, MIN(recorded_at) AS first_seen, MAX(recorded_at) AS last_seen,
-                   AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses,
-                   AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
-                   SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks,
-                   MAX(total_roadworks) AS peak_roadworks
-            FROM telemetry_snapshots{where_sql}
-        """, params)
-        s = dict(cur.fetchone())
-        cur.execute(f"""
-            SELECT hour_of_day, COUNT(*) AS samples, AVG(total_buses) AS avg_buses,
-                   AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
-                   SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks
-            FROM telemetry_snapshots{where_sql}
-            GROUP BY hour_of_day ORDER BY hour_of_day ASC
-        """, params)
-        h_rows = {int(r["hour_of_day"]): dict(r) for r in cur.fetchall()}
-        cur.execute("""
-            SELECT season, COUNT(*) AS samples, AVG(total_buses) AS avg_buses,
-                   AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
-                   SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks
-            FROM telemetry_snapshots GROUP BY season
-        """)
-        s_rows = {r["season"]: dict(r) for r in cur.fetchall()}
-        cur.execute(f"""
-            SELECT recorded_at, total_buses, avg_delay_sec, compliant_buses, tracked_buses, total_roadworks
-            FROM telemetry_snapshots{where_sql} ORDER BY id DESC LIMIT 30
-        """, params)
-        recent = [dict(r) for r in reversed(cur.fetchall())]
-        conn.close()
+          def init_telemetry_db():
+              with DB_LOCK:
+                  conn = sqlite3.connect(DB_PATH, timeout=30)
+                  cur = conn.cursor()
+                  cur.execute("""
+                      CREATE TABLE IF NOT EXISTS telemetry_snapshots (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          recorded_at TEXT NOT NULL,
+                          ts REAL NOT NULL,
+                          hour_of_day INTEGER NOT NULL,
+                          day_of_week INTEGER NOT NULL,
+                          season TEXT NOT NULL,
+                          total_buses INTEGER NOT NULL,
+                          tracked_buses INTEGER NOT NULL,
+                          compliant_buses INTEGER NOT NULL,
+                          early_buses INTEGER NOT NULL,
+                          late_buses INTEGER NOT NULL,
+                          severe_buses INTEGER NOT NULL,
+                          avg_delay_sec REAL,
+                          total_roadworks INTEGER NOT NULL,
+                          total_incident_delay_sec INTEGER NOT NULL
+                      )
+                  """)
+                  conn.commit()
+                  conn.close()
 
-    tracked = s.get("sum_tracked") or 0
-    comp = s.get("sum_compliant") or 0
-    hourly = []
-    for h in range(24):
-        r = h_rows.get(h)
-        ht = (r.get("sum_tracked") or 0) if r else 0
-        hc = (r.get("sum_compliant") or 0) if r else 0
-        hourly.append({
-            "hour": f"{h:02d}:00",
-            "samples": r["samples"] if r else 0,
-            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
-            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
-            "doc14_pct": round((hc / ht) * 100, 1) if ht > 0 else None,
-            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0,
-        })
-    seasonal = []
-    for sea in ("Spring", "Summer", "Autumn", "Winter"):
-        r = s_rows.get(sea)
-        st_tr = (r.get("sum_tracked") or 0) if r else 0
-        st_co = (r.get("sum_compliant") or 0) if r else 0
-        seasonal.append({
-            "season": sea,
-            "samples": r["samples"] if r else 0,
-            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
-            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
-            "doc14_pct": round((st_co / st_tr) * 100, 1) if st_tr > 0 else None,
-            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0,
-        })
-    return {
-        "season_filter": season_filter,
-        "snapshots": s.get("snapshots") or 0,
-        "first_seen": s.get("first_seen"),
-        "last_seen": s.get("last_seen"),
-        "avg_buses": round(s["avg_buses"], 1) if s.get("avg_buses") is not None else 0,
-        "peak_buses": s.get("peak_buses") or 0,
-        "avg_delay_min": round((s["avg_delay_sec"] or 0) / 60.0, 2) if s.get("avg_delay_sec") is not None else 0,
-        "doc14_pct": round((comp / tracked) * 100, 1) if tracked > 0 else None,
-        "avg_roadworks": round(s["avg_roadworks"], 2) if s.get("avg_roadworks") is not None else 0,
-        "peak_roadworks": s.get("peak_roadworks") or 0,
-        "hourly": hourly,
-        "seasonal": seasonal,
-        "recent": recent,
-    }
-'''
-    code = code.replace("def find_custom_logo():", telemetry_block + "\ndef find_custom_logo():", 1)
+          def record_telemetry_snapshot(buses, incidents=None):
+              if not isinstance(buses, list):
+                  return
+              now = datetime.now()
+              ts = time.time()
+              delays = [float(b["delay"]) for b in buses if b.get("coordinates") and b.get("delay") is not None]
+              compliant = sum(1 for d in delays if -59 <= d <= 359)
+              early = sum(1 for d in delays if d < -59)
+              late = sum(1 for d in delays if 359 < d <= 600)
+              severe = sum(1 for d in delays if d > 600)
+              total_buses = sum(1 for b in buses if b.get("coordinates"))
+              avg_delay = round(sum(delays) / len(delays), 1) if delays else None
+              inc_list = incidents if isinstance(incidents, list) else []
+              inc_delay = sum(int((i.get("properties") or {}).get("delay") or 0) for i in inc_list)
 
-if 'elif self.path.startswith("/kpis"):' not in code:
-    kpi_handler = '''        elif self.path.startswith("/kpis"):
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            season = (qs.get("season") or ["ALL"])[0]
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(query_telemetry_kpis(season)).encode("utf-8"))
-        elif self.path.startswith("/telemetry.csv"):
-            init_telemetry_db()
-            with DB_LOCK:
-                conn = sqlite3.connect(DB_PATH, timeout=30)
-                cur = conn.cursor()
-                cur.execute("SELECT * FROM telemetry_snapshots ORDER BY id DESC LIMIT 5000")
-                cols = [c[0] for c in cur.description]
-                rows = cur.fetchall()
-                conn.close()
-            buf = io.StringIO()
-            w = csv.writer(buf)
-            w.writerow(cols)
-            w.writerows(rows)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", "attachment; filename=east_sussex_telemetry.csv")
-            self.end_headers()
-            self.wfile.write(buf.getvalue().encode("utf-8"))
-'''
-    code = code.replace('        elif self.path.startswith("/trail"):', kpi_handler + '        elif self.path.startswith("/trail"):', 1)
+              with DB_LOCK:
+                  conn = sqlite3.connect(DB_PATH, timeout=30)
+                  cur = conn.cursor()
+                  cur.execute("SELECT ts FROM telemetry_snapshots ORDER BY id DESC LIMIT 1")
+                  last = cur.fetchone()
+                  if last and (ts - float(last[0])) < 10.0:
+                      conn.close()
+                      return
+                  cur.execute("""
+                      INSERT INTO telemetry_snapshots (
+                          recorded_at, ts, hour_of_day, day_of_week, season,
+                          total_buses, tracked_buses, compliant_buses, early_buses,
+                          late_buses, severe_buses, avg_delay_sec,
+                          total_roadworks, total_incident_delay_sec
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  """, (
+                      now.strftime("%Y-%m-%d %H:%M:%S"), ts, now.hour, now.weekday(),
+                      get_season_label(now), total_buses, len(delays), compliant,
+                      early, late, severe, avg_delay, len(inc_list), inc_delay
+                  ))
+                  conn.commit()
+                  conn.close()
 
-if "record_telemetry_snapshot(buses)" not in code:
-    code = code.replace("record_vehicles_batch(buses)", "record_vehicles_batch(buses)\n            record_telemetry_snapshot(buses)", 1)
+          def query_telemetry_kpis(season_filter="ALL"):
+              init_telemetry_db()
+              where_sql = " WHERE season = ?" if season_filter in ("Winter", "Spring", "Summer", "Autumn") else ""
+              params = [season_filter] if where_sql else []
+              with DB_LOCK:
+                  conn = sqlite3.connect(DB_PATH, timeout=30)
+                  conn.row_factory = sqlite3.Row
+                  cur = conn.cursor()
+                  cur.execute(f"""
+                      SELECT COUNT(*) AS snapshots, MIN(recorded_at) AS first_seen, MAX(recorded_at) AS last_seen,
+                             AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses,
+                             AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
+                             SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks,
+                             MAX(total_roadworks) AS peak_roadworks
+                      FROM telemetry_snapshots{where_sql}
+                  """, params)
+                  s = dict(cur.fetchone())
+                  cur.execute(f"""
+                      SELECT hour_of_day, COUNT(*) AS samples, AVG(total_buses) AS avg_buses,
+                             AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
+                             SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks
+                      FROM telemetry_snapshots{where_sql}
+                      GROUP BY hour_of_day ORDER BY hour_of_day ASC
+                  """, params)
+                  h_rows = {int(r["hour_of_day"]): dict(r) for r in cur.fetchall()}
+                  cur.execute("""
+                      SELECT season, COUNT(*) AS samples, AVG(total_buses) AS avg_buses,
+                             AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant,
+                             SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks
+                      FROM telemetry_snapshots GROUP BY season
+                  """)
+                  s_rows = {r["season"]: dict(r) for r in cur.fetchall()}
+                  cur.execute(f"""
+                      SELECT recorded_at, total_buses, avg_delay_sec, compliant_buses, tracked_buses, total_roadworks
+                      FROM telemetry_snapshots{where_sql} ORDER BY id DESC LIMIT 30
+                  """, params)
+                  recent = [dict(r) for r in reversed(cur.fetchall())]
+                  conn.close()
 
-if "init_telemetry_db()" not in code:
-    code = code.replace("if __name__ == \"__main__\":", 'if __name__ == "__main__":\n    init_telemetry_db()', 1)
+              tracked = s.get("sum_tracked") or 0
+              comp = s.get("sum_compliant") or 0
+              hourly = []
+              for h in range(24):
+                  r = h_rows.get(h)
+                  ht = (r.get("sum_tracked") or 0) if r else 0
+                  hc = (r.get("sum_compliant") or 0) if r else 0
+                  hourly.append({
+                      "hour": f"{h:02d}:00",
+                      "samples": r["samples"] if r else 0,
+                      "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
+                      "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
+                      "doc14_pct": round((hc / ht) * 100, 1) if ht > 0 else None,
+                      "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0,
+                  })
+              seasonal = []
+              for sea in ("Spring", "Summer", "Autumn", "Winter"):
+                  r = s_rows.get(sea)
+                  st_tr = (r.get("sum_tracked") or 0) if r else 0
+                  st_co = (r.get("sum_compliant") or 0) if r else 0
+                  seasonal.append({
+                      "season": sea,
+                      "samples": r["samples"] if r else 0,
+                      "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
+                      "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
+                      "doc14_pct": round((st_co / st_tr) * 100, 1) if st_tr > 0 else None,
+                      "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0,
+                  })
+              return {
+                  "season_filter": season_filter,
+                  "snapshots": s.get("snapshots") or 0,
+                  "first_seen": s.get("first_seen"),
+                  "last_seen": s.get("last_seen"),
+                  "avg_buses": round(s["avg_buses"], 1) if s.get("avg_buses") is not None else 0,
+                  "peak_buses": s.get("peak_buses") or 0,
+                  "avg_delay_min": round((s["avg_delay_sec"] or 0) / 60.0, 2) if s.get("avg_delay_sec") is not None else 0,
+                  "doc14_pct": round((comp / tracked) * 100, 1) if tracked > 0 else None,
+                  "avg_roadworks": round(s["avg_roadworks"], 2) if s.get("avg_roadworks") is not None else 0,
+                  "peak_roadworks": s.get("peak_roadworks") or 0,
+                  "hourly": hourly,
+                  "seasonal": seasonal,
+                  "recent": recent,
+              }
+          '''
+              code = code.replace("def find_custom_logo():", block + "\ndef find_custom_logo():", 1)
 
-ast.parse(code)
-with open("app.py", "w", encoding="utf-8") as f:
-    f.write(code)
-print("app.py patched and syntax-verified cleanly.")
+          if 'elif self.path.startswith("/kpis"):' not in code:
+              route_block = '''        elif self.path.startswith("/kpis"):
+                      qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                      season = (qs.get("season") or ["ALL"])[0]
+                      self.send_response(200)
+                      self.send_header("Content-Type", "application/json")
+                      self.end_headers()
+                      self.wfile.write(json.dumps(query_telemetry_kpis(season)).encode("utf-8"))
+                  elif self.path.startswith("/telemetry.csv"):
+                      init_telemetry_db()
+                      with DB_LOCK:
+                          conn = sqlite3.connect(DB_PATH, timeout=30)
+                          cur = conn.cursor()
+                          cur.execute("SELECT * FROM telemetry_snapshots ORDER BY id DESC LIMIT 5000")
+                          cols = [c[0] for c in cur.description]
+                          rows = cur.fetchall()
+                          conn.close()
+                      buf = io.StringIO()
+                      w = csv.writer(buf)
+                      w.writerow(cols)
+                      w.writerows(rows)
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/csv; charset=utf-8")
+                      self.send_header("Content-Disposition", "attachment; filename=east_sussex_telemetry.csv")
+                      self.end_headers()
+                      self.wfile.write(buf.getvalue().encode("utf-8"))
+          '''
+              code = code.replace('        elif self.path.startswith("/trail"):', route_block + '        elif self.path.startswith("/trail"):', 1)
+
+          if "record_telemetry_snapshot(buses)" not in code:
+              code = code.replace("record_vehicles_batch(buses)", "record_vehicles_batch(buses)\n            record_telemetry_snapshot(buses)", 1)
+
+          if "init_telemetry_db()" not in code:
+              code = code.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n    init_telemetry_db()', 1)
+
+          ast.parse(code)
+          with open("app.py", "w", encoding="utf-8") as f:
+              f.write(code)
+          print("Patched and verified app.py")
+          EOF
+      - name: Commit updated app.py
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add app.py
+          git diff --staged --quiet || (git commit -m "Apply KPI and seasonal telemetry patch to app.py" && git push)
