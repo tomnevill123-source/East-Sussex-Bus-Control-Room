@@ -18,53 +18,6 @@ VEHICLE_TRAILS = {}
 TRAILS_LOCK = threading.Lock()
 MAX_SERVER_TRAIL_POINTS = 120
 
-def get_bus_key_py(bus):
-    v = bus.get("vehicle") or {}
-    svc = bus.get("service") or {}
-    return str(v.get("id") or v.get("reg") or v.get("name") or f"{svc.get('line_name', '?')}-{bus.get('destination', '')}")
-
-def record_vehicles_batch(buses):
-    if not isinstance(buses, list):
-        return
-    now_str = datetime.now().strftime("%H:%M:%S")
-    now_ts = time.time()
-    with TRAILS_LOCK:
-        for bus in buses:
-            coords = bus.get("coordinates")
-            if not coords or len(coords) < 2:
-                continue
-            lon, lat = coords[0], coords[1]
-            key = get_bus_key_py(bus)
-            pts = VEHICLE_TRAILS.setdefault(key, [])
-            if not pts or abs(pts[-1]["lat"] - lat) > 0.00003 or abs(pts[-1]["lon"] - lon) > 0.00003:
-                pts.append({
-                    "lat": lat,
-                    "lon": lon,
-                    "time": now_str,
-                    "ts": now_ts,
-                    "delay": bus.get("delay")
-                })
-                if len(pts) > MAX_SERVER_TRAIL_POINTS:
-                    del pts[:-MAX_SERVER_TRAIL_POINTS]
-            else:
-                pts[-1]["ts"] = now_ts
-        stale_keys = [k for k, pts in VEHICLE_TRAILS.items() if not pts or (now_ts - pts[-1].get("ts", now_ts)) > 10800]
-        for k in stale_keys:
-            del VEHICLE_TRAILS[k]
-
-def background_vehicle_tracker():
-    corridor_url = "https://bustimes.org/vehicles.json?ymax=51.15&ymin=50.72&xmax=0.85&xmin=-0.30"
-    while True:
-        try:
-            req = urllib.request.Request(corridor_url, headers={"User-Agent": "Mozilla/5.0"})
-            raw = urllib.request.urlopen(req, timeout=15).read()
-            buses = json.loads(raw.decode("utf-8"))
-            record_vehicles_batch(buses)
-            record_telemetry_snapshot(buses)
-        except Exception:
-            pass
-        time.sleep(15)
-
 DB_PATH = os.environ.get("TELEMETRY_DB_PATH") or "/tmp/east_sussex_telemetry.db"
 DB_LOCK = threading.Lock()
 
@@ -189,10 +142,181 @@ def query_telemetry_kpis(season_filter="ALL"):
         if season_filter in ("Winter", "Spring", "Summer", "Autumn"):
             where_sql = " WHERE season = ?"
             params.append(season_filter)
-q1 = (
+
+        cur.execute(
             "SELECT COUNT(*) AS snapshots, MIN(recorded_at) AS first_seen, MAX(recorded_at) AS last_seen, "
-            "AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses, AVG(avg_delay_sec) AS avg_delay_sec, "
-            "SUM(compliant_buses) AS sum_compliant, SUM(tracked_buses) AS sum_tracked, "
-            "AVG(total_roadworks) AS avg_roadworks, MAX(total_roadworks) AS peak_roadworks "
-            "FROM telemetry_snapshots" + where_sql)
-        cur.execute(q1, params)
+            "AVG(total_buses) AS avg_buses, MAX(total_buses) AS peak_buses, "
+            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
+            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks, "
+            "MAX(total_roadworks) AS peak_roadworks FROM telemetry_snapshots" + where_sql,
+            params
+        )
+        summary_row = dict(cur.fetchone())
+
+        cur.execute(
+            "SELECT hour_of_day, COUNT(*) AS samples, AVG(total_buses) AS avg_buses, "
+            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
+            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks "
+            "FROM telemetry_snapshots" + where_sql + " GROUP BY hour_of_day ORDER BY hour_of_day ASC",
+            params
+        )
+        hourly_rows = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            "SELECT season, COUNT(*) AS samples, AVG(total_buses) AS avg_buses, "
+            "AVG(avg_delay_sec) AS avg_delay_sec, SUM(compliant_buses) AS sum_compliant, "
+            "SUM(tracked_buses) AS sum_tracked, AVG(total_roadworks) AS avg_roadworks "
+            "FROM telemetry_snapshots GROUP BY season"
+        )
+        seasonal_rows = [dict(r) for r in cur.fetchall()]
+
+        cur.execute(
+            "SELECT recorded_at, total_buses, avg_delay_sec, compliant_buses, tracked_buses, total_roadworks "
+            "FROM telemetry_snapshots" + where_sql + " ORDER BY id DESC LIMIT 30",
+            params
+        )
+        recent_rows = [dict(r) for r in reversed(cur.fetchall())]
+        conn.close()
+
+    tracked_sum = summary_row.get("sum_tracked") or 0
+    comp_sum = summary_row.get("sum_compliant") or 0
+    doc14_pct = round((comp_sum / tracked_sum) * 100, 1) if tracked_sum > 0 else None
+
+    hourly_map = {int(r["hour_of_day"]): r for r in hourly_rows}
+    hourly_series = []
+    for h in range(24):
+        r = hourly_map.get(h)
+        h_tracked = (r.get("sum_tracked") or 0) if r else 0
+        h_comp = (r.get("sum_compliant") or 0) if r else 0
+        hourly_series.append({
+            "hour": f"{h:02d}:00",
+            "samples": r["samples"] if r else 0,
+            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
+            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
+            "doc14_pct": round((h_comp / h_tracked) * 100, 1) if h_tracked > 0 else None,
+            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0
+        })
+
+    seasonal_order = ["Spring", "Summer", "Autumn", "Winter"]
+    season_map = {r["season"]: r for r in seasonal_rows}
+    seasonal_series = []
+    for s in seasonal_order:
+        r = season_map.get(s)
+        s_tracked = (r.get("sum_tracked") or 0) if r else 0
+        s_comp = (r.get("sum_compliant") or 0) if r else 0
+        seasonal_series.append({
+            "season": s,
+            "samples": r["samples"] if r else 0,
+            "avg_buses": round(r["avg_buses"], 1) if r and r["avg_buses"] is not None else 0,
+            "avg_delay_min": round((r["avg_delay_sec"] or 0) / 60.0, 2) if r and r["avg_delay_sec"] is not None else 0,
+            "doc14_pct": round((s_comp / s_tracked) * 100, 1) if s_tracked > 0 else None,
+            "avg_roadworks": round(r["avg_roadworks"], 2) if r and r["avg_roadworks"] is not None else 0
+        })
+
+    return {
+        "season_filter": season_filter,
+        "snapshots": summary_row.get("snapshots") or 0,
+        "first_seen": summary_row.get("first_seen"),
+        "last_seen": summary_row.get("last_seen"),
+        "avg_buses": round(summary_row["avg_buses"], 1) if summary_row.get("avg_buses") is not None else 0,
+        "peak_buses": summary_row.get("peak_buses") or 0,
+        "avg_delay_min": round((summary_row["avg_delay_sec"] or 0) / 60.0, 2) if summary_row.get("avg_delay_sec") is not None else 0,
+        "doc14_pct": doc14_pct,
+        "avg_roadworks": round(summary_row["avg_roadworks"], 2) if summary_row.get("avg_roadworks") is not None else 0,
+        "peak_roadworks": summary_row.get("peak_roadworks") or 0,
+        "hourly": hourly_series,
+        "seasonal": seasonal_series,
+        "recent": recent_rows
+    }
+
+def get_bus_key_py(bus):
+    v = bus.get("vehicle") or {}
+    svc = bus.get("service") or {}
+    return str(v.get("id") or v.get("reg") or v.get("name") or f"{svc.get('line_name', '?')}-{bus.get('destination', '')}")
+
+def record_vehicles_batch(buses):
+    if not isinstance(buses, list):
+        return
+    now_str = datetime.now().strftime("%H:%M:%S")
+    now_ts = time.time()
+    with TRAILS_LOCK:
+        for bus in buses:
+            coords = bus.get("coordinates")
+            if not coords or len(coords) < 2:
+                continue
+            lon, lat = coords[0], coords[1]
+            key = get_bus_key_py(bus)
+            pts = VEHICLE_TRAILS.setdefault(key, [])
+            if not pts or abs(pts[-1]["lat"] - lat) > 0.00003 or abs(pts[-1]["lon"] - lon) > 0.00003:
+                pts.append({
+                    "lat": lat,
+                    "lon": lon,
+                    "time": now_str,
+                    "ts": now_ts,
+                    "delay": bus.get("delay")
+                })
+                if len(pts) > MAX_SERVER_TRAIL_POINTS:
+                    del pts[:-MAX_SERVER_TRAIL_POINTS]
+            else:
+                pts[-1]["ts"] = now_ts
+        stale_keys = [k for k, pts in VEHICLE_TRAILS.items() if not pts or (now_ts - pts[-1].get("ts", now_ts)) > 10800]
+        for k in stale_keys:
+            del VEHICLE_TRAILS[k]
+
+def background_vehicle_tracker():
+    corridor_url = "https://bustimes.org/vehicles.json?ymax=51.15&ymin=50.72&xmax=0.85&xmin=-0.30"
+    while True:
+        try:
+            req = urllib.request.Request(corridor_url, headers={"User-Agent": "Mozilla/5.0"})
+            raw = urllib.request.urlopen(req, timeout=15).read()
+            buses = json.loads(raw.decode("utf-8"))
+            record_vehicles_batch(buses)
+            record_telemetry_snapshot(buses)
+        except Exception:
+            pass
+        time.sleep(15)
+
+def find_custom_logo():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for ext in ("png", "jpg", "jpeg", "svg", "webp", "PNG", "JPG", "JPEG", "SVG"):
+        matches = glob.glob(os.path.join(base_dir, f"logo*.{ext}"))
+        if matches:
+            path = matches[0]
+            mime = "image/svg+xml" if ext.lower() == "svg" else f"image/{ext.lower().replace('jpg', 'jpeg')}"
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+    return ""
+
+def load_official_naptan_stops():
+    global NAPTAN_STOPS
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(base_dir, "east_sussex_naptan_cache.json"), "/tmp/east_sussex_naptan_cache.json"):
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    NAPTAN_STOPS = json.load(f)
+                print(f"Loaded {len(NAPTAN_STOPS)} stops from cache.", flush=True)
+                return
+            except Exception:
+                pass
+
+    print("Downloading DfT NaPTAN stops in background...", flush=True)
+    stops = []
+    for area_code in ("140", "149", "910"):
+        try:
+            url = f"https://naptan.api.dft.gov.uk/v1/access-nodes?atcoAreaCodes={area_code}&dataFormat=csv"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            raw_csv = urllib.request.urlopen(req, timeout=45).read().decode("utf-8-sig", errors="replace")
+            reader = csv.DictReader(io.StringIO(raw_csv))
+            for row in reader:
+                if (row.get("Status") or "active").strip().lower() in ("del", "deleted", "inactive"):
+                    continue
+                stop_type = (row.get("StopType") or "").strip()
+                if stop_type and stop_type not in ("BCT", "BCS", "BCQ", "BST", "RRL", "RSE", "RLY"):
+                    continue
+                try:
+                    lat = float(row.get("Latitude") or 0)
+                    lon = float(row.get("Longitude") or 0)
+                except ValueError:
+                    continue
