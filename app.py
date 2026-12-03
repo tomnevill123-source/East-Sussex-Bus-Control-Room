@@ -183,6 +183,24 @@ HTML = """<!DOCTYPE html>
       box-shadow: 0 2px 10px rgba(0,0,0,0.2); font-size: 12px; line-height: 1.6;
     }
     .dot { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: middle; }
+    #fleet-board {
+      display: none; position: fixed; top: 56px; left: 0; bottom: 0; width: 360px; max-width: 92vw;
+      z-index: 1150; background: #0f172a; color: #f8fafc; border-right: 1px solid #334155;
+      box-shadow: 6px 0 24px rgba(0,0,0,0.45); flex-direction: column;
+    }
+    #fleet-board-header {
+      padding: 12px 14px; border-bottom: 1px solid #1e293b; display: flex;
+      justify-content: space-between; align-items: center; font-weight: 800; font-size: 13px; color: #38bdf8;
+    }
+    #fleet-board-list { flex: 1; overflow-y: auto; padding: 8px; }
+    .fleet-row {
+      background: #1e293b; border: 1px solid #334155; border-radius: 7px;
+      padding: 8px 10px; margin-bottom: 7px; cursor: pointer; font-size: 12px;
+      transition: border-color 0.15s ease;
+    }
+    .fleet-row:hover { border-color: #38bdf8; }
+    .fleet-row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px; }
+    .fleet-pill { padding: 1px 6px; border-radius: 4px; font-weight: 800; font-size: 11px; color: white; }
   </style>
 </head>
 <body>
@@ -191,7 +209,11 @@ HTML = """<!DOCTYPE html>
   <div class="brand-box" id="brandBox"></div>
   <div class="divider"></div>
   <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
+  <select id="operatorFilter" class="btn" onchange="renderFilteredBuses()" style="max-width:155px;">
+    <option value="">All Operators</option>
+  </select>
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
+  <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
   <div class="divider"></div>
   <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
   <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
@@ -203,6 +225,7 @@ HTML = """<!DOCTYPE html>
     <span class="comp-dot"></span>
     <span id="comp-text">Doc 14: --% (Target 95%)</span>
   </div>
+  <button id="refreshToggle" class="btn" onclick="toggleAutoRefresh()" title="Pause or resume 15s live feed">Auto: 15s</button>
   <div id="status-pill">Connecting...</div>
 </div>
 
@@ -221,6 +244,14 @@ HTML = """<!DOCTYPE html>
   <div class="comp-note" id="comp-regulatory-note">
     Traffic Commissioner benchmark: <strong>95.0%</strong> within tolerance window.
   </div>
+</div>
+
+<div id="fleet-board">
+  <div id="fleet-board-header">
+    <span id="fleet-board-title">Live Fleet Board (0)</span>
+    <span style="cursor:pointer; color:#94a3b8; font-size:15px;" onclick="toggleFleetBoard()">✕</span>
+  </div>
+  <div id="fleet-board-list"></div>
 </div>
 
 <div id="map"></div>
@@ -249,11 +280,11 @@ HTML = """<!DOCTYPE html>
   })();
 
   const osmStandard = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" });
-  const voyagerMap = L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
-  const positronLight = L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
-  const darkMatter = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", { subdomains: "abcd", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CARTO" });
+  const transitBase = L.tileLayer("https://tileserver.memomaps.de/tilegen/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap &copy; ÖPNVKarte" });
+  const cyclOsmBase = L.tileLayer("https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png", { subdomains: "abc", maxZoom: 20, attribution: "&copy; OpenStreetMap &copy; CyclOSM" });
   const satelliteMap = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "&copy; Esri" });
-  const railOverlay = L.tileLayer("https://{s}.tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", { subdomains: "abc", maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
+  const railOverlay = L.tileLayer("https://tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
+  const railSignalsOverlay = L.tileLayer("https://tiles.openrailwaymap.org/signals/{z}/{x}/{y}.png", { maxZoom: 19, opacity: 0.85, attribution: "&copy; OpenRailwayMap" });
   const trafficFlow = TOMTOM_KEY ? L.tileLayer(`https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key=${TOMTOM_KEY}`, { opacity: 0.75, maxZoom: 19 }) : L.layerGroup();
   trafficFlow.on("tileerror", e => e.tile.style.display = "none");
 
@@ -266,9 +297,8 @@ HTML = """<!DOCTYPE html>
   L.control.layers(
     {
       "UK Street Map (OSM)": osmStandard,
-      "Clean Voyager": voyagerMap,
-      "Light Control Room": positronLight,
-      "Night / Dark Mode": darkMatter,
+      "Public Transit Map (Bus & Rail)": transitBase,
+      "Cycle & Speed-Limit Map (CyclOSM)": cyclOsmBase,
       "Satellite Aerial": satelliteMap
     },
     {
@@ -276,6 +306,7 @@ HTML = """<!DOCTYPE html>
       "Official DfT NaPTAN Stops": stopLayer,
       "Roadworks & Closures": roadworksLayer,
       "Railway Lines (OpenRailwayMap)": railOverlay,
+      "Railway Signals & Protection": railSignalsOverlay,
       "Live Traffic Flow": trafficFlow
     },
     { collapsed: true }
@@ -302,6 +333,8 @@ HTML = """<!DOCTYPE html>
 
   let cachedBuses = [];
   let delayedOnly = false;
+  let autoRefreshEnabled = true;
+  let refreshCountdown = 15;
 
   function jumpTo(lat, lon, zoom) { map.setView([lat, lon], zoom); }
 
@@ -331,6 +364,40 @@ HTML = """<!DOCTYPE html>
   function toggleComplianceModal() {
     const modal = document.getElementById("compliance-modal");
     modal.style.display = (modal.style.display === "block") ? "none" : "block";
+  }
+  function toggleFleetBoard() {
+    const board = document.getElementById("fleet-board");
+    const btn = document.getElementById("fleetBoardBtn");
+    const open = board.style.display !== "flex";
+    board.style.display = open ? "flex" : "none";
+    btn.classList.toggle("active-delay", open);
+    if (open) renderFilteredBuses();
+  }
+  function toggleAutoRefresh() {
+    autoRefreshEnabled = !autoRefreshEnabled;
+    const btn = document.getElementById("refreshToggle");
+    if (autoRefreshEnabled) {
+      refreshCountdown = 15;
+      btn.textContent = "Auto: 15s";
+      btn.classList.remove("active-delay");
+      updateBuses();
+    } else {
+      btn.textContent = "Paused";
+      btn.classList.add("active-delay");
+    }
+  }
+  function syncOperatorDropdown(buses) {
+    const sel = document.getElementById("operatorFilter");
+    const current = sel.value;
+    const ops = new Set();
+    buses.forEach(b => {
+      const op = extractTimetableMeta(b).operator;
+      if (op) ops.add(String(op));
+    });
+    const sorted = Array.from(ops).sort();
+    sel.innerHTML = `<option value="">All Operators (${sorted.length})</option>` +
+      sorted.map(o => `<option value="${o.replace(/"/g, "&quot;")}">${o}</option>`).join("");
+    if (sorted.includes(current)) sel.value = current;
   }
 
   function updateComplianceStats(stats) {
@@ -380,11 +447,14 @@ HTML = """<!DOCTYPE html>
 
   function renderFilteredBuses() {
     const query = document.getElementById("routeFilter").value.trim().toLowerCase();
+    const opFilter = document.getElementById("operatorFilter").value;
     const pill = document.getElementById("status-pill");
+    const boardList = document.getElementById("fleet-board-list");
     busLayer.clearLayers();
 
     let shown = 0;
     const stats = { ontime: 0, early: 0, late: 0, severe: 0, unsched: 0 };
+    const boardRows = [];
 
     cachedBuses.forEach(bus => {
       if (!bus.coordinates) return;
@@ -395,11 +465,16 @@ HTML = """<!DOCTYPE html>
       const reg = String(bus.vehicle?.reg || "");
       const heading = bus.heading;
       const delaySecs = bus.delay;
+      const meta = extractTimetableMeta(bus);
+
+      if (opFilter && String(meta.operator || "") !== opFilter) return;
 
       if (query) {
         const matchesLine = line.toLowerCase() === query || line.toLowerCase().includes(query);
         const matchesFleet = fleet.toLowerCase().includes(query) || reg.toLowerCase().includes(query);
-        if (!matchesLine && !matchesFleet) return;
+        const matchesMeta = [meta.blockRef, meta.journeyRef, meta.operator, dest]
+          .some(v => v && String(v).toLowerCase().includes(query));
+        if (!matchesLine && !matchesFleet && !matchesMeta) return;
       }
 
       let cls = "status-unknown", txt = "Not in service / No timetable", label = line;
@@ -431,7 +506,6 @@ HTML = """<!DOCTYPE html>
         iconSize: [56, 24]
       });
 
-      const meta = extractTimetableMeta(bus);
       const details = [
         `<strong>Route ${line}</strong> → ${dest}`,
         `<strong>Status:</strong> ${txt}`,
@@ -442,14 +516,32 @@ HTML = """<!DOCTYPE html>
         meta.origin ? `<strong>Origin:</strong> ${meta.origin}` : null,
         meta.departureTime ? `<strong>Aimed Dep:</strong> ${meta.departureTime}` : null,
         (heading !== null && heading !== undefined) ? `<strong>Heading:</strong> ${Math.round(heading)}°` : null,
-        meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null
+        meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null,
+        `<a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lon}" target="_blank" style="color:#0284c7; font-weight:700;">Open Street View at Bus ↗</a>`
       ].filter(Boolean).join("<br>");
 
-      L.marker([lat, lon], { icon })
+      const marker = L.marker([lat, lon], { icon })
         .bindPopup(details)
         .addTo(busLayer);
+
+      boardRows.push({
+        delaySort: (delaySecs === null || delaySecs === undefined) ? -99999 : delaySecs,
+        html: `<div class="fleet-row" onclick="map.setView([${lat}, ${lon}], 16)">
+          <div class="fleet-row-top">
+            <span><span class="fleet-pill ${cls}">${label}</span> <strong>${dest}</strong></span>
+            <span style="color:#94a3b8; font-size:11px;">${fleet}</span>
+          </div>
+          <div style="color:#cbd5e1; font-size:11px;">${txt}${meta.operator ? " • " + meta.operator : ""}</div>
+        </div>`
+      });
       shown++;
     });
+
+    boardRows.sort((a, b) => b.delaySort - a.delaySort);
+    document.getElementById("fleet-board-title").textContent = `Live Fleet Board (${shown} buses, worst delay first)`;
+    boardList.innerHTML = boardRows.length
+      ? boardRows.map(r => r.html).join("")
+      : `<div style="color:#94a3b8; padding:12px; font-size:12px;">No buses match current filter.</div>`;
 
     updateComplianceStats(stats);
     pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${new Date().toLocaleTimeString()}`;
@@ -460,6 +552,7 @@ HTML = """<!DOCTYPE html>
     try {
       const res = await fetch(`/vehicles?ymax=${b.getNorth()}&ymin=${b.getSouth()}&xmax=${b.getEast()}&xmin=${b.getWest()}`);
       cachedBuses = await res.json();
+      syncOperatorDropdown(cachedBuses);
       renderFilteredBuses();
     } catch (e) {
       document.getElementById("status-pill").textContent = "Retrying feed...";
@@ -510,8 +603,16 @@ HTML = """<!DOCTYPE html>
   updateBuses();
   updateStops();
   updateRoadworks();
-  setInterval(updateBuses, 15000);
-  setInterval(updateStops, 15000);
+  setInterval(() => {
+    if (!autoRefreshEnabled) return;
+    refreshCountdown--;
+    if (refreshCountdown <= 0) {
+      refreshCountdown = 15;
+      updateBuses();
+      updateStops();
+    }
+    document.getElementById("refreshToggle").textContent = `Auto: ${refreshCountdown}s`;
+  }, 1000);
   setInterval(updateRoadworks, 120000);
 </script>
 </body>
