@@ -14,6 +14,9 @@ import socketserver
 from datetime import datetime
 
 NAPTAN_STOPS = []
+GEOCODE_CACHE = {}
+GEOCODE_LOCK = threading.Lock()
+LAST_NOMINATIM_TS = 0.0
 VEHICLE_TRAILS = {}
 TRAILS_LOCK = threading.Lock()
 MAX_SERVER_TRAIL_POINTS = 120
@@ -930,6 +933,28 @@ HTML = """<!DOCTYPE html>
       padding: 2px 7px; border-radius: 5px;
     }
     .vh-meta { color: #94a3b8; font-size: 11px; line-height: 1.45; }
+    .map-search-box {
+      background: rgba(15, 23, 42, 0.95); border: 1px solid #334155; border-radius: 10px;
+      padding: 6px; width: 320px; max-width: calc(100vw - 28px);
+      box-shadow: 0 6px 20px rgba(0,0,0,0.35); color: #f8fafc;
+    }
+    .map-search-row { display: flex; gap: 5px; align-items: center; }
+    .map-search-input {
+      flex: 1; background: #1e293b; border: 1px solid #334155; color: #f8fafc;
+      padding: 7px 10px; border-radius: 7px; font-size: 12px; outline: none;
+    }
+    .map-search-input:focus { border-color: #38bdf8; }
+    .map-search-input::placeholder { color: #94a3b8; }
+    .map-search-results {
+      margin-top: 6px; max-height: 240px; overflow-y: auto; display: none;
+      border-top: 1px solid #1e293b; padding-top: 4px;
+    }
+    .map-search-item {
+      padding: 7px 8px; border-radius: 6px; cursor: pointer; font-size: 12px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .map-search-item:hover { background: #1e293b; }
+    .map-search-sub { font-size: 10px; color: #94a3b8; margin-top: 1px; }
   </style>
 </head>
 <body>
@@ -1139,6 +1164,79 @@ HTML = """<!DOCTYPE html>
     return div;
   };
   legend.addTo(map);
+
+  const searchPinLayer = L.layerGroup().addTo(map);
+  const mapSearchControl = L.control({ position: "topleft" });
+  mapSearchControl.onAdd = function () {
+    const wrap = L.DomUtil.create("div", "map-search-box");
+    L.DomEvent.disableClickPropagation(wrap);
+    L.DomEvent.disableScrollPropagation(wrap);
+    wrap.innerHTML = `
+      <div class="map-search-row">
+        <input id="mapPlaceInput" class="map-search-input" type="text" placeholder="Search place, postcode, street or stop..." onkeydown="if(event.key==='Enter') runMapPlaceSearch()" />
+        <button class="btn" style="background:#0284c7; border-color:#38bdf8; color:#fff;" onclick="runMapPlaceSearch()">Go</button>
+        <button class="btn" onclick="clearMapPlaceSearch()" title="Clear search pin">✕</button>
+      </div>
+      <div id="mapSearchResults" class="map-search-results"></div>
+    `;
+    return wrap;
+  };
+  mapSearchControl.addTo(map);
+
+  async function runMapPlaceSearch() {
+    const inp = document.getElementById("mapPlaceInput");
+    const box = document.getElementById("mapSearchResults");
+    const q = (inp.value || "").trim();
+    if (!q) {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "block";
+    box.innerHTML = `<div class="map-search-sub" style="padding:6px;">Searching places &amp; NaPTAN stops...</div>`;
+    try {
+      const res = await fetch(`/geocode?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      const items = data.results || [];
+      if (!items.length) {
+        box.innerHTML = `<div class="map-search-sub" style="padding:6px;">No matching places or stops found for "${q}".</div>`;
+        return;
+      }
+      box.innerHTML = items.map((it, i) => `
+        <div class="map-search-item" onclick="selectMapSearchResult(${i})">
+          <div style="font-weight:700; color:#f8fafc;">${it.kind === "stop" ? "🚏 " : "📍 "}${it.label}</div>
+          <div class="map-search-sub">${it.subtitle || ""}</div>
+        </div>
+      `).join("");
+      window.__lastMapSearchItems = items;
+    } catch (e) {
+      box.innerHTML = `<div class="map-search-sub" style="padding:6px;">Search failed — please try again.</div>`;
+    }
+  }
+
+  function selectMapSearchResult(idx) {
+    const items = window.__lastMapSearchItems || [];
+    const it = items[idx];
+    if (!it) return;
+    searchPinLayer.clearLayers();
+    map.setView([it.lat, it.lon], it.kind === "stop" ? 17 : 15);
+    const pinIcon = L.divIcon({
+      className: "",
+      html: `<div style="background:#e11d48; color:#fff; border:2px solid #fff; border-radius:50%; width:22px; height:22px; line-height:18px; text-align:center; font-weight:800; box-shadow:0 2px 6px rgba(0,0,0,0.45);">★</div>`,
+      iconSize: [22, 22]
+    });
+    const extra = it.atco ? `<br><a href="https://bustimes.org/stops/${it.atco}" target="_blank" style="color:#0284c7; font-weight:700;">Live Stop Departures ↗</a>` : "";
+    L.marker([it.lat, it.lon], { icon: pinIcon })
+      .bindPopup(`<strong>${it.label}</strong><br><span style="color:#64748b;">${it.subtitle || ""}</span>${extra}`)
+      .addTo(searchPinLayer)
+      .openPopup();
+    document.getElementById("mapSearchResults").style.display = "none";
+  }
+
+  function clearMapPlaceSearch() {
+    document.getElementById("mapPlaceInput").value = "";
+    document.getElementById("mapSearchResults").style.display = "none";
+    searchPinLayer.clearLayers();
+  }
 
   let cachedBuses = [];
   let selectedBusKey = null;
@@ -1805,6 +1903,93 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(data)
+        elif self.path.startswith("/geocode"):
+            global LAST_NOMINATIM_TS
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q = (qs.get("q") or [""])[0].strip()
+            results = []
+            if q:
+                ql = q.lower()
+                # 1. Instant local NaPTAN stop/station matches first
+                for st in NAPTAN_STOPS:
+                    hay = f"{st.get('name','')} {st.get('indicator','')} {st.get('street','')} {st.get('locality','')} {st.get('atco','')}".lower()
+                    if ql in hay:
+                        label_parts = [st.get("name", "Stop")]
+                        if st.get("indicator"):
+                            label_parts.append(f"({st['indicator']})")
+                        if st.get("locality"):
+                            label_parts.append(f"— {st['locality']}")
+                        results.append({
+                            "label": " ".join(label_parts),
+                            "subtitle": f"NaPTAN Stop • ATCO {st.get('atco','')}",
+                            "lat": st["lat"],
+                            "lon": st["lon"],
+                            "kind": "stop",
+                            "atco": st.get("atco", "")
+                        })
+                        if len(results) >= 4:
+                            break
+
+                # 2. Cached Nominatim place/address/postcode search (explicit submit only, no autocomplete)
+                cache_key = ql
+                cached_nom = None
+                with GEOCODE_LOCK:
+                    entry = GEOCODE_CACHE.get(cache_key)
+                    if entry and (time.time() - entry["ts"]) < 86400:
+                        cached_nom = entry["items"]
+
+                if cached_nom is None:
+                    nom_items = []
+                    with GEOCODE_LOCK:
+                        now_t = time.time()
+                        wait_s = 1.05 - (now_t - LAST_NOMINATIM_TS)
+                        if wait_s > 0:
+                            time.sleep(wait_s)
+                        LAST_NOMINATIM_TS = time.time()
+                        try:
+                            nom_url = (
+                                "https://nominatim.openstreetmap.org/search?format=json&limit=6"
+                                "&countrycodes=gb&viewbox=-0.35,51.15,0.85,50.70&bounded=0&q="
+                                + urllib.parse.quote(q)
+                            )
+                            req = urllib.request.Request(
+                                nom_url,
+                                headers={
+                                    "User-Agent": "EastSussexControlRoom/1.0 (local-control-room-app)",
+                                    "Accept": "application/json",
+                                },
+                            )
+                            raw = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="replace")
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, list):
+                                for item in parsed:
+                                    try:
+                                        lat_v = float(item["lat"])
+                                        lon_v = float(item["lon"])
+                                    except (KeyError, ValueError, TypeError):
+                                        continue
+                                    disp = str(item.get("display_name") or q)
+                                    parts = [p.strip() for p in disp.split(",") if p.strip()]
+                                    short_title = parts[0] if parts else q
+                                    sub_title = ", ".join(parts[1:4]) if len(parts) > 1 else "Place / Address"
+                                    nom_items.append({
+                                        "label": short_title,
+                                        "subtitle": sub_title,
+                                        "lat": lat_v,
+                                        "lon": lon_v,
+                                        "kind": "place",
+                                    })
+                        except Exception:
+                            nom_items = []
+                        GEOCODE_CACHE[cache_key] = {"ts": time.time(), "items": nom_items}
+                    cached_nom = nom_items
+
+                results.extend(cached_nom)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"results": results[:8]}).encode("utf-8"))
         elif self.path.startswith("/vehicle-history"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             vkey = (qs.get("key") or [""])[0]
