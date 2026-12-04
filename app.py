@@ -115,10 +115,56 @@ def sample_corridor_congestion():
     avg_cong = round(sum(ratios) / len(ratios), 1) if ratios else None
     return avg_cong, incidents_count
 
+def _matches_kpi_scope(bus):
+    """
+    KPI tracking scope:
+    - Stagecoach South East (Eastbourne depot)
+    - Brighton & Hove routes 12 and 28
+    - Metrobus route 500
+    """
+    svc = bus.get("service") or {}
+    veh = bus.get("vehicle") or {}
+    line = str(svc.get("line_name") or "").strip().upper()
+
+    op_parts = []
+    for candidate in (bus.get("operator"), svc.get("operator"), veh.get("operator"), bus.get("operator_name")):
+        if isinstance(candidate, dict):
+            op_parts.extend(str(v) for v in candidate.values() if v)
+        elif candidate:
+            op_parts.append(str(candidate))
+    op_text = " ".join(op_parts).lower()
+
+    depot_parts = []
+    for candidate in (bus.get("depot"), veh.get("depot"), svc.get("depot")):
+        if isinstance(candidate, dict):
+            depot_parts.extend(str(v) for v in candidate.values() if v)
+        elif candidate:
+            depot_parts.append(str(candidate))
+    depot_text = " ".join(depot_parts).lower()
+
+    is_stagecoach_eastbourne = (
+        ("stagecoach" in op_text)
+        and ("eastbourne" in depot_text or "eastbourne" in op_text)
+    )
+    is_bh_12_28 = (
+        line in ("12", "28")
+        and ("brighton" in op_text or "hove" in op_text or "b&h" in op_text)
+    )
+    is_metrobus_500 = (
+        line == "500"
+        and ("metrobus" in op_text or "metro" in op_text)
+    )
+    return is_stagecoach_eastbourne or is_bh_12_28 or is_metrobus_500
+
+
 def record_telemetry_snapshot(buses):
     init_analytics_db()
     if not isinstance(buses, list) or not buses:
         return
+    kpi_buses = [b for b in buses if _matches_kpi_scope(b)]
+    if not kpi_buses:
+        return
+
     now = datetime.now()
     now_ts = time.time()
 
@@ -131,10 +177,10 @@ def record_telemetry_snapshot(buses):
             conn.close()
             return
 
-        total = len(buses)
+        total = len(kpi_buses)
         compliant = early = late = severe = 0
         delays = []
-        for b in buses:
+        for b in kpi_buses:
             d = b.get("delay")
             if d is None:
                 continue
@@ -580,7 +626,7 @@ HTML = """<!DOCTYPE html>
 <div id="analytics-drawer">
   <div class="an-header">
     <div>
-      <div class="an-title">East Sussex Bus & Traffic Flow Analytics (Time-of-Day & Seasonal KPIs)</div>
+      <div class="an-title">Scoped Bus & Traffic Flow KPIs: Stagecoach Eastbourne • B&amp;H 12 &amp; 28 • Metrobus 500</div>
       <div id="an-meta" style="font-size:11px; color:#94a3b8;">Loading historical telemetry...</div>
     </div>
     <div class="an-controls">
@@ -615,7 +661,7 @@ HTML = """<!DOCTYPE html>
     <div class="kpi-card">
       <div class="kpi-label">Corridor Traffic Congestion</div>
       <div class="kpi-val" id="kpi-cong">--%</div>
-      <div class="kpi-sub">Eastbourne • A27 • Hailsham • Lewes</div>
+      <div class="kpi-sub">Stagecoach EB • B&amp;H 12/28 • Metrobus 500</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Avg Active Fleet / Snapshot</div>
