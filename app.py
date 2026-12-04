@@ -1176,8 +1176,8 @@ HTML = """<!DOCTYPE html>
 <div id="alerts-drawer" class="side-drawer">
   <div class="sd-header">
     <div>
-      <div style="font-weight:800; font-size:14px; color:#f87171;">Live Control Alerts &amp; Delay Hotspots</div>
-      <div id="al-sub" style="font-size:11px; color:#94a3b8;">Bunching (&lt;350m same route/dir), Severe (+10m) &amp; Early (&gt;1m)</div>
+      <div style="font-weight:800; font-size:14px; color:#f87171;">Control Regulation &amp; Live Alerts</div>
+      <div id="al-sub" style="font-size:11px; color:#94a3b8;">Suggested short-turns, run-light recovery, spacing holds &amp; hotspots</div>
     </div>
     <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="toggleAlertsDrawer()">✕</span>
   </div>
@@ -1196,6 +1196,7 @@ HTML = """<!DOCTYPE html>
   <div style="padding:10px 14px; border-bottom:1px solid #1e293b; background:#0b1120;">
     <div style="display:flex; gap:6px; margin-bottom:6px;">
       <select id="shiftCat" class="an-select" style="flex:1;">
+        <option value="Regulation Order">Regulation Order</option>
         <option value="Diversion">Diversion / Closure</option>
         <option value="Delay">Corridor Delay</option>
         <option value="Rail Replacement">Rail Replacement</option>
@@ -1259,11 +1260,12 @@ HTML = """<!DOCTYPE html>
 
   const busLayer = L.layerGroup();
   const catchmentLayer = L.layerGroup();
+  const regulationLayer = L.layerGroup();
   const trailLayer = L.layerGroup();
   const stopLayer = L.layerGroup();
   const roadworksLayer = L.layerGroup();
 
-  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, catchmentLayer, trailLayer, stopLayer, busLayer, roadworksLayer] });
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, catchmentLayer, regulationLayer, trailLayer, stopLayer, busLayer, roadworksLayer] });
 
   L.control.layers(
     {
@@ -2134,16 +2136,103 @@ HTML = """<!DOCTYPE html>
     d.style.display = (d.style.display === "flex") ? "none" : "flex";
   }
 
+  // Key East Sussex & Brighton/Hailsham/Lewes turnback & timing points for service regulation
+  const TURNBACK_NODES = [
+    { name: "Eastbourne Terminus Rd / Cornfield Rd", lat: 50.7685, lon: 0.2845, area: "Eastbourne" },
+    { name: "Eastbourne Pier / Grand Parade", lat: 50.7666, lon: 0.2925, area: "Eastbourne" },
+    { name: "Hampden Park Station / Brassey Ave", lat: 50.7936, lon: 0.2738, area: "Hampden Park" },
+    { name: "Langney Shopping Centre", lat: 50.7988, lon: 0.3175, area: "Langney" },
+    { name: "Sovereign Harbour / Crumbles", lat: 50.7912, lon: 0.3292, area: "Sovereign Harbour" },
+    { name: "Old Town / Victoria Drive", lat: 50.7745, lon: 0.2640, area: "Old Town" },
+    { name: "Polegate High Street / Station", lat: 50.8195, lon: 0.2445, area: "Polegate" },
+    { name: "Hailsham High Street / Vicarage Field", lat: 50.8620, lon: 0.2565, area: "Hailsham" },
+    { name: "Seaford Station / Library", lat: 50.7725, lon: 0.1018, area: "Seaford" },
+    { name: "Newhaven Town / South Way", lat: 50.7938, lon: 0.0485, area: "Newhaven" },
+    { name: "Peacehaven Meridian Centre", lat: 50.7955, lon: 0.0025, area: "Peacehaven" },
+    { name: "Lewes Bus Station / Friars Walk", lat: 50.8715, lon: 0.0115, area: "Lewes" },
+    { name: "Brighton Old Steine / Churchill Sq", lat: 50.8220, lon: -0.1375, area: "Brighton" },
+    { name: "Bexhill Devonshire Square", lat: 50.8405, lon: 0.4715, area: "Bexhill" },
+    { name: "Hastings Station / Harold Place", lat: 50.8555, lon: 0.5775, area: "Hastings" }
+  ];
+
+  function findNearestTurnback(lat, lon) {
+    let best = TURNBACK_NODES[0];
+    let bestDist = Infinity;
+    TURNBACK_NODES.forEach(n => {
+      const d = haversineMeters(lat, lon, n.lat, n.lon);
+      if (d < bestDist) {
+        bestDist = d;
+        best = n;
+      }
+    });
+    return { node: best, distMeters: Math.round(bestDist) };
+  }
+
+  function previewRegulationPlan(busLat, busLon, targetLat, targetLon, label) {
+    regulationLayer.clearLayers();
+    const pts = [[busLat, busLon], [targetLat, targetLon]];
+    L.polyline(pts, {
+      color: "#38bdf8",
+      weight: 4,
+      dashArray: "8, 8",
+      opacity: 0.95
+    }).bindTooltip(label, { permanent: true, direction: "center" }).addTo(regulationLayer);
+
+    L.circleMarker([targetLat, targetLon], {
+      radius: 8,
+      color: "#ffffff",
+      weight: 2,
+      fillColor: "#0284c7",
+      fillOpacity: 0.95
+    }).bindPopup(`<strong>Suggested Turnback / Restart Point</strong><br>${label}`).addTo(regulationLayer).openPopup();
+
+    map.fitBounds(L.latLngBounds(pts).pad(0.35));
+  }
+
+  function clearRegulationPreview() {
+    regulationLayer.clearLayers();
+  }
+
+  async function acceptRegulationPlan(routeRef, summaryText) {
+    const params = new URLSearchParams({
+      action: "add",
+      category: "Regulation Order",
+      ref: routeRef,
+      text: summaryText
+    });
+    await fetch(`/shift-notes?${params.toString()}`);
+    const d = document.getElementById("shift-drawer");
+    d.style.display = "flex";
+    loadShiftNotes();
+  }
+
+  window.__regPlans = [];
+
   function computeLiveAlertsAndHotspots(buses) {
     const alerts = [];
+    const plans = [];
     const routeStats = {};
     const valid = (buses || []).filter(b => Array.isArray(b.coordinates) && b.coordinates.length >= 2);
+
+    // Group vehicles by route & destination to inspect headways and follower availability
+    const serviceGroups = {};
+    valid.forEach(b => {
+      const line = String(b.service?.line_name || "?").trim();
+      const dest = String(b.destination || "Unknown").trim();
+      if (line && line !== "?") {
+        const gKey = `${line}__${dest}`;
+        (serviceGroups[gKey] = serviceGroups[gKey] || []).push(b);
+      }
+    });
 
     valid.forEach(b => {
       const line = String(b.service?.line_name || "?").trim();
       const dest = b.destination || "Unknown";
       const fleet = b.vehicle?.name || "Unknown";
       const d = b.delay;
+      const lat = b.coordinates[1], lon = b.coordinates[0];
+      const meta = extractTimetableMeta(b);
+
       if (line && line !== "?") {
         const rs = routeStats[line] || { line, total: 0, delayed: 0, maxDelayMin: 0, sumDelayMin: 0, timed: 0 };
         rs.total++;
@@ -2156,31 +2245,95 @@ HTML = """<!DOCTYPE html>
         }
         routeStats[line] = rs;
       }
+
       if (d !== null && d !== undefined) {
+        const lateMins = Math.round(d / 60);
         if (d > 600) {
           alerts.push({
             type: "severe",
             badge: "SEVERE +10m",
             chipClass: "chip-severe",
-            title: `Route ${line} → ${dest} (+${Math.round(d / 60)} min)`,
+            title: `Route ${line} → ${dest} (+${lateMins} min)`,
             sub: `Fleet ${fleet} exceeding 10m late threshold`,
-            lat: b.coordinates[1],
-            lon: b.coordinates[0]
+            lat, lon
           });
+
+          // Build Operational Service Regulation Recommendation
+          const peers = (serviceGroups[`${line}__${dest}`] || []).filter(p => getBusKey(p) !== getBusKey(b));
+          const nearestPeer = peers
+            .map(p => ({ p, dist: Math.round(haversineMeters(lat, lon, p.coordinates[1], p.coordinates[0])) }))
+            .sort((a, c) => a.dist - c.dist)[0];
+
+          const tb = findNearestTurnback(lat, lon);
+          const hasCloseFollower = nearestPeer && nearestPeer.dist <= 2200;
+
+          if (lateMins >= 15 || hasCloseFollower) {
+            const actionType = lateMins >= 18
+              ? "CURTAIL / SHORT-TURN & RESTART ON TIME"
+              : "CURTAIL AT SAFE TURNBACK & RUN LIGHT TO RESTART";
+            const followerNote = hasCloseFollower
+              ? `Follower ${nearestPeer.p.vehicle?.name || "bus"} is ${nearestPeer.dist}m behind to lift remaining passengers.`
+              : `Transfer passengers at ${tb.node.name} (${tb.distMeters}m away) onto next departure.`;
+            const orderText = `Route ${line} (${fleet}${meta.blockRef ? ", Block " + meta.blockRef : ""}) running +${lateMins}m late: Terminate/short-turn at ${tb.node.name}, transfer pax, and run light / hold to restart next scheduled trip on time.`;
+
+            plans.push({
+              severity: "HIGH",
+              color: "#dc2626",
+              badge: actionType,
+              route: `Route ${line}`,
+              fleet,
+              headline: `Terminate ${fleet} at ${tb.node.name} & restart next working on time`,
+              rationale: `+${lateMins}m behind schedule; completing full outer loop risks cascading late return.${meta.blockRef ? " Protects Block " + meta.blockRef + " changeover." : ""} ${followerNote}`,
+              busLat: lat, busLon: lon,
+              targetLat: tb.node.lat, targetLon: tb.node.lon,
+              targetName: tb.node.name,
+              orderText
+            });
+          } else {
+            const orderText = `Route ${line} (${fleet}) running +${lateMins}m late: Express / omit unrequested stops if empty, or short-turn at ${tb.node.name} if delay reaches +15m.`;
+            plans.push({
+              severity: "MED",
+              color: "#ea580c",
+              badge: "RECOVERY / EXPRESS MONITOR",
+              route: `Route ${line}`,
+              fleet,
+              headline: `Monitor ${fleet} (+${lateMins}m) — prepare turnback at ${tb.node.name}`,
+              rationale: `Currently ${tb.distMeters}m from ${tb.node.name}. If delay exceeds +15m before outer terminus, curtail and restart return working on schedule.`,
+              busLat: lat, busLon: lon,
+              targetLat: tb.node.lat, targetLon: tb.node.lon,
+              targetName: tb.node.name,
+              orderText
+            });
+          }
         } else if (d < -59) {
+          const earlyMins = Math.round(Math.abs(d) / 60);
           alerts.push({
             type: "early",
             badge: "EARLY",
             chipClass: "chip-early",
-            title: `Route ${line} → ${dest} (${Math.round(Math.abs(d) / 60)} min early)`,
+            title: `Route ${line} → ${dest} (${earlyMins} min early)`,
             sub: `Fleet ${fleet} running ahead of Doc 14 window`,
-            lat: b.coordinates[1],
-            lon: b.coordinates[0]
+            lat, lon
+          });
+          const tb = findNearestTurnback(lat, lon);
+          plans.push({
+            severity: "HIGH",
+            color: "#f59e0b",
+            badge: "HOLD AT TIMING POINT (DOC 14)",
+            route: `Route ${line}`,
+            fleet,
+            headline: `Instruct ${fleet} to hold ${earlyMins}m at next Timing Point (PTP)`,
+            rationale: `Running ${earlyMins}m early breaches Statutory Doc 14 (-59s limit) and risks Traffic Commissioner s.155 penalty. Hold at nearest safe timing point (${tb.node.name}) until scheduled departure.`,
+            busLat: lat, busLon: lon,
+            targetLat: tb.node.lat, targetLon: tb.node.lon,
+            targetName: tb.node.name,
+            orderText: `Route ${line} (${fleet}) running ${earlyMins}m early: Instruct driver to hold at next Timing Point (PTP) until scheduled departure time to restore Doc 14 compliance.`
           });
         }
       }
     });
 
+    // Pairwise route bunching (< 350m apart on same route & destination)
     for (let i = 0; i < valid.length; i++) {
       for (let j = i + 1; j < valid.length; j++) {
         const a = valid[i], b = valid[j];
@@ -2190,18 +2343,38 @@ HTML = """<!DOCTYPE html>
         if ((a.destination || "") !== (b.destination || "")) continue;
         const dist = Math.round(haversineMeters(a.coordinates[1], a.coordinates[0], b.coordinates[1], b.coordinates[0]));
         if (dist <= 350) {
+          const fA = a.vehicle?.name || "Lead Bus";
+          const fB = b.vehicle?.name || "Following Bus";
           alerts.push({
             type: "bunch",
             badge: "BUNCHING",
             chipClass: "chip-bunch",
             title: `Route ${la} → ${a.destination || ""} (${dist}m apart)`,
-            sub: `${a.vehicle?.name || "Bus A"} & ${b.vehicle?.name || "Bus B"} bunched`,
+            sub: `${fA} & ${fB} bunched`,
             lat: a.coordinates[1],
             lon: a.coordinates[0]
+          });
+
+          const tb = findNearestTurnback(a.coordinates[1], a.coordinates[0]);
+          const leadDelay = Math.round((a.delay || 0) / 60);
+          plans.push({
+            severity: "HIGH",
+            color: "#7c3aed",
+            badge: "HEADWAY SPACING / OVERHAUL",
+            route: `Route ${la}`,
+            fleet: `${fA} + ${fB}`,
+            headline: `Regulate headway: Leapfrog ${fA} or hold ${fB} 3–4 mins`,
+            rationale: `${fA} (${leadDelay > 0 ? "+" + leadDelay + "m" : "on time"}) and ${fB} are ${dist}m apart on Route ${la}. Have ${fA} run express / drop-off only to clear heavy stops while ${fB} picks up, or short-turn ${fA} at ${tb.node.name} to plug the return headway gap.`,
+            busLat: a.coordinates[1], busLon: a.coordinates[0],
+            targetLat: tb.node.lat, targetLon: tb.node.lon,
+            targetName: tb.node.name,
+            orderText: `Route ${la} bunching (${fA} & ${fB}, ${dist}m apart): Regulate headway — run lead bus ${fA} drop-off only / short-turn at ${tb.node.name} and hold follower ${fB} 3 mins at timing point to restore even interval.`
           });
         }
       }
     }
+
+    window.__regPlans = plans;
 
     const btn = document.getElementById("alertsBtn");
     if (btn) {
@@ -2217,11 +2390,37 @@ HTML = """<!DOCTYPE html>
       .sort((a, b) => b.maxDelayMin - a.maxDelayMin)
       .slice(0, 6);
 
-    let html = `<div style="margin-bottom:8px;"><strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Active Service Alerts (${alerts.length})</strong></div>`;
-    if (alerts.length === 0) {
-      html += `<div class="sd-card" style="color:#4ade80;">✅ No bunching, early-running, or +10m severe delays detected in view.</div>`;
+    let html = `<div style="margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
+      <strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Suggested Controller Arrangements (${plans.length})</strong>
+      <button class="btn" style="padding:2px 7px; font-size:10px;" onclick="clearRegulationPreview()">Clear Map Line</button>
+    </div>`;
+
+    if (plans.length === 0) {
+      html += `<div class="sd-card" style="color:#4ade80;">✅ No service regulation interventions required — all tracked services are operating within headway and Doc 14 tolerances.</div>`;
     } else {
-      alerts.slice(0, 25).forEach(al => {
+      plans.slice(0, 15).forEach((pl, idx) => {
+        const safeRef = `${pl.route} (${pl.fleet})`.replace(/'/g, "\'");
+        const safeOrder = pl.orderText.replace(/'/g, "\'");
+        html += `<div class="sd-card" style="border-left:4px solid ${pl.color};">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+            <span class="alert-chip" style="background:${pl.color}; color:#fff;">${pl.badge}</span>
+            <span style="font-size:11px; font-weight:800; color:#38bdf8;">${pl.route} • ${pl.fleet}</span>
+          </div>
+          <div style="font-weight:800; font-size:12px; color:#f8fafc; margin-bottom:4px;">${pl.headline}</div>
+          <div style="color:#cbd5e1; font-size:11px; line-height:1.4; margin-bottom:7px;">${pl.rationale}</div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn" style="padding:3px 8px; font-size:10px; border-color:#38bdf8; color:#38bdf8;" onclick="previewRegulationPlan(${pl.busLat}, ${pl.busLon}, ${pl.targetLat}, ${pl.targetLon}, '${pl.route} → ${pl.targetName.replace(/'/g, "\'")}')">🗺️ Preview Turnback</button>
+            <button class="btn" style="padding:3px 8px; font-size:10px; background:#0284c7; border-color:#38bdf8; color:#fff;" onclick="acceptRegulationPlan('${safeRef}', '${safeOrder}')">✓ Log Order to Shift Log</button>
+          </div>
+        </div>`;
+      });
+    }
+
+    html += `<div style="margin:12px 0 8px 0;"><strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Live Service Alerts (${alerts.length})</strong></div>`;
+    if (alerts.length === 0) {
+      html += `<div class="sd-card" style="color:#94a3b8;">No active alerts in current map bounds.</div>`;
+    } else {
+      alerts.slice(0, 20).forEach(al => {
         html += `<div class="sd-card" style="cursor:pointer;" onclick="map.setView([${al.lat}, ${al.lon}], 16)">
           <div style="margin-bottom:3px;"><span class="alert-chip ${al.chipClass}">${al.badge}</span><strong>${al.title}</strong></div>
           <div style="color:#94a3b8; font-size:11px;">${al.sub}</div>
