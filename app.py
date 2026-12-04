@@ -58,6 +58,32 @@ def init_analytics_db():
                 ON telemetry_snapshots(season, hour_of_day);
             CREATE INDEX IF NOT EXISTS idx_snapshots_ts
                 ON telemetry_snapshots(ts);
+
+            CREATE TABLE IF NOT EXISTS vehicle_trip_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                service_date TEXT NOT NULL,
+                vehicle_key TEXT NOT NULL,
+                vehicle_id TEXT,
+                fleet_name TEXT,
+                reg TEXT,
+                operator_name TEXT,
+                line_name TEXT,
+                destination TEXT,
+                block_ref TEXT,
+                journey_ref TEXT,
+                aimed_dep TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                first_ts REAL NOT NULL,
+                last_ts REAL NOT NULL,
+                last_lat REAL,
+                last_lon REAL,
+                max_delay_sec REAL,
+                last_delay_sec REAL,
+                pings INTEGER DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_vth_date_veh
+                ON vehicle_trip_history(service_date, vehicle_key);
         """)
         conn.commit()
         conn.close()
@@ -302,6 +328,303 @@ def get_bus_key_py(bus):
     svc = bus.get("service") or {}
     return str(v.get("id") or v.get("reg") or v.get("name") or f"{svc.get('line_name', '?')}-{bus.get('destination', '')}")
 
+
+def _extract_bus_duty_fields(bus):
+    v = bus.get("vehicle") or {}
+    svc = bus.get("service") or {}
+    j = bus.get("journey") or {}
+
+    veh_id = str(v.get("id") or "").strip()
+    fleet_name = str(v.get("name") or "").strip()
+    reg = str(v.get("reg") or "").strip()
+    line_name = str(svc.get("line_name") or "?").strip()
+    destination = str(bus.get("destination") or "Not in service").strip()
+
+    op_name = ""
+    for cand in (bus.get("operator"), svc.get("operator"), v.get("operator"), bus.get("operator_name"), bus.get("noc"), svc.get("noc")):
+        if isinstance(cand, dict):
+            op_name = str(cand.get("name") or cand.get("operator_name") or cand.get("short_name") or cand.get("code") or "").strip()
+        elif cand:
+            op_name = str(cand).strip()
+        if op_name:
+            break
+
+    block_ref = ""
+    for k in ("block", "block_ref", "block_number", "duty", "duty_number", "working", "vehicle_block"):
+        val = bus.get(k) or j.get(k)
+        if val is not None and str(val).strip():
+            block_ref = str(val).strip()
+            break
+
+    journey_ref = ""
+    for k in ("journey_ref", "vehicle_journey_ref", "trip_id", "journey_id", "ticket_machine_code", "id", "ref", "code"):
+        val = bus.get(k) if k != "id" else j.get(k)
+        if val is None:
+            val = j.get(k)
+        if val is not None and str(val).strip():
+            journey_ref = str(val).strip()
+            break
+
+    aimed_dep = ""
+    for k in ("departure_time", "origin_aimed_departure_time", "aimed_departure_time", "start_time"):
+        val = bus.get(k) or j.get(k)
+        if val is not None and str(val).strip():
+            aimed_dep = str(val).strip()
+            break
+
+    return {
+        "vehicle_key": get_bus_key_py(bus),
+        "vehicle_id": veh_id,
+        "fleet_name": fleet_name,
+        "reg": reg,
+        "operator_name": op_name,
+        "line_name": line_name,
+        "destination": destination,
+        "block_ref": block_ref,
+        "journey_ref": journey_ref,
+        "aimed_dep": aimed_dep,
+    }
+
+
+def record_vehicle_duties(buses):
+    """Logs every trip / duty leg operated by each vehicle per calendar day into SQLite."""
+    init_analytics_db()
+    if not isinstance(buses, list) or not buses:
+        return
+    now = datetime.now()
+    service_date = now.strftime("%Y-%m-%d")
+    now_hm = now.strftime("%H:%M:%S")
+    now_ts = time.time()
+
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        for bus in buses:
+            coords = bus.get("coordinates")
+            if not coords or len(coords) < 2:
+                continue
+            lon, lat = float(coords[0]), float(coords[1])
+            meta = _extract_bus_duty_fields(bus)
+            delay = bus.get("delay")
+            delay_val = float(delay) if delay is not None else None
+
+            last = conn.execute(
+                """
+                SELECT * FROM vehicle_trip_history
+                WHERE service_date = ? AND vehicle_key = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (service_date, meta["vehicle_key"]),
+            ).fetchone()
+
+            same_trip = False
+            if last:
+                same_line = (last["line_name"] or "") == meta["line_name"]
+                same_dest = (last["destination"] or "") == meta["destination"]
+                same_jref = (
+                    (not meta["journey_ref"] and not last["journey_ref"])
+                    or (meta["journey_ref"] == (last["journey_ref"] or ""))
+                )
+                same_dep = (
+                    (not meta["aimed_dep"] and not last["aimed_dep"])
+                    or (meta["aimed_dep"] == (last["aimed_dep"] or ""))
+                )
+                gap_ok = (now_ts - float(last["last_ts"])) <= 2700
+                same_trip = same_line and same_dest and same_jref and same_dep and gap_ok
+
+            if same_trip:
+                prev_max = last["max_delay_sec"]
+                if delay_val is None:
+                    new_max = prev_max
+                elif prev_max is None:
+                    new_max = delay_val
+                else:
+                    new_max = max(float(prev_max), delay_val)
+
+                conn.execute(
+                    """
+                    UPDATE vehicle_trip_history
+                    SET last_seen = ?,
+                        last_ts = ?,
+                        last_lat = ?,
+                        last_lon = ?,
+                        max_delay_sec = ?,
+                        last_delay_sec = COALESCE(?, last_delay_sec),
+                        block_ref = COALESCE(NULLIF(?, ''), block_ref),
+                        journey_ref = COALESCE(NULLIF(?, ''), journey_ref),
+                        aimed_dep = COALESCE(NULLIF(?, ''), aimed_dep),
+                        pings = pings + 1
+                    WHERE id = ?
+                    """,
+                    (
+                        now_hm,
+                        now_ts,
+                        lat,
+                        lon,
+                        new_max,
+                        delay_val,
+                        meta["block_ref"],
+                        meta["journey_ref"],
+                        meta["aimed_dep"],
+                        last["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO vehicle_trip_history (
+                        service_date, vehicle_key, vehicle_id, fleet_name, reg,
+                        operator_name, line_name, destination, block_ref,
+                        journey_ref, aimed_dep, first_seen, last_seen,
+                        first_ts, last_ts, last_lat, last_lon,
+                        max_delay_sec, last_delay_sec, pings
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        service_date,
+                        meta["vehicle_key"],
+                        meta["vehicle_id"],
+                        meta["fleet_name"],
+                        meta["reg"],
+                        meta["operator_name"],
+                        meta["line_name"],
+                        meta["destination"],
+                        meta["block_ref"],
+                        meta["journey_ref"],
+                        meta["aimed_dep"],
+                        now_hm,
+                        now_hm,
+                        now_ts,
+                        now_ts,
+                        lat,
+                        lon,
+                        delay_val,
+                        delay_val,
+                    ),
+                )
+        conn.commit()
+        conn.close()
+
+
+def _fetch_bustimes_vehicle_journeys(veh_id: str, service_date: str):
+    """Fetches historical journeys for a vehicle/date from bustimes.org if available."""
+    if not veh_id or not veh_id.isdigit():
+        return []
+    results = []
+    # Try bustimes.org JSON endpoint first, then parse HTML vehicle history table if needed
+    urls = [
+        f"https://bustimes.org/vehicles/{veh_id}/journeys.json?date={urllib.parse.quote(service_date)}",
+        f"https://bustimes.org/api/vehiclejourneys/?vehicle={urllib.parse.quote(veh_id)}&date={urllib.parse.quote(service_date)}",
+    ]
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+            raw = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="replace")
+            parsed = json.loads(raw)
+            items = parsed.get("results") if isinstance(parsed, dict) else parsed
+            if isinstance(items, list) and items:
+                for it in items:
+                    svc = it.get("service") or {}
+                    line = str(it.get("line_name") or svc.get("line_name") or it.get("route_name") or "?").strip()
+                    dest = str(it.get("destination") or it.get("headsign") or "").strip()
+                    dep = str(it.get("datetime") or it.get("start_time") or it.get("departure_time") or "").strip()
+                    if "T" in dep:
+                        dep = dep.split("T", 1)[1][:5]
+                    code = str(it.get("code") or it.get("id") or "").strip()
+                    results.append({
+                        "source": "bustimes.org",
+                        "line_name": line,
+                        "destination": dest or "Scheduled Journey",
+                        "block_ref": str(it.get("block") or "").strip(),
+                        "journey_ref": code,
+                        "aimed_dep": dep,
+                        "first_seen": dep or "--:--",
+                        "last_seen": "",
+                        "max_delay_sec": None,
+                        "last_delay_sec": None,
+                        "pings": None,
+                    })
+                return results
+        except Exception:
+            pass
+    return results
+
+
+def get_vehicle_history_payload(vehicle_key: str, veh_id: str, fleet_name: str, reg: str, service_date: str):
+    init_analytics_db()
+    if not service_date:
+        service_date = datetime.now().strftime("%Y-%m-%d")
+
+    conn = get_analytics_conn()
+    clauses = ["vehicle_key = ?"]
+    params = [service_date, vehicle_key]
+    if veh_id:
+        clauses.append("vehicle_id = ?")
+        params.append(veh_id)
+    if reg:
+        clauses.append("reg = ?")
+        params.append(reg)
+    if fleet_name:
+        clauses.append("fleet_name = ?")
+        params.append(fleet_name)
+
+    where_veh = " OR ".join(clauses)
+    rows = conn.execute(
+        f"""
+        SELECT * FROM vehicle_trip_history
+        WHERE service_date = ? AND ({where_veh})
+        ORDER BY first_ts ASC
+        """,
+        params,
+    ).fetchall()
+
+    date_rows = conn.execute(
+        f"""
+        SELECT DISTINCT service_date FROM vehicle_trip_history
+        WHERE ({where_veh})
+        ORDER BY service_date DESC
+        LIMIT 60
+        """,
+        params[1:],
+    ).fetchall()
+    conn.close()
+
+    local_trips = []
+    for r in rows:
+        local_trips.append({
+            "source": "Local Tracker",
+            "line_name": r["line_name"] or "?",
+            "destination": r["destination"] or "Not in service",
+            "block_ref": r["block_ref"] or "",
+            "journey_ref": r["journey_ref"] or "",
+            "aimed_dep": r["aimed_dep"] or "",
+            "first_seen": r["first_seen"],
+            "last_seen": r["last_seen"],
+            "max_delay_sec": r["max_delay_sec"],
+            "last_delay_sec": r["last_delay_sec"],
+            "pings": r["pings"],
+            "last_lat": r["last_lat"],
+            "last_lon": r["last_lon"],
+        })
+
+    remote_trips = _fetch_bustimes_vehicle_journeys(veh_id, service_date)
+    available_dates = [r["service_date"] for r in date_rows]
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if today_str not in available_dates:
+        available_dates.insert(0, today_str)
+
+    return {
+        "service_date": service_date,
+        "vehicle_key": vehicle_key,
+        "vehicle_id": veh_id,
+        "fleet_name": fleet_name,
+        "reg": reg,
+        "available_dates": available_dates,
+        "local_trips": local_trips,
+        "remote_trips": remote_trips,
+        "bustimes_url": f"https://bustimes.org/vehicles/{veh_id}?date={urllib.parse.quote(service_date)}" if veh_id and veh_id.isdigit() else "",
+    }
+
+
 def record_vehicles_batch(buses):
     if not isinstance(buses, list):
         return
@@ -331,6 +654,10 @@ def record_vehicles_batch(buses):
         stale_keys = [k for k, pts in VEHICLE_TRAILS.items() if not pts or (now_ts - pts[-1].get("ts", now_ts)) > 10800]
         for k in stale_keys:
             del VEHICLE_TRAILS[k]
+    try:
+        record_vehicle_duties(buses)
+    except Exception:
+        pass
     try:
         record_telemetry_snapshot(buses)
     except Exception:
@@ -572,6 +899,37 @@ HTML = """<!DOCTYPE html>
     }
     .chart-card h4 { margin: 0 0 10px 0; font-size: 13px; color: #e2e8f0; }
     .chart-wrap { position: relative; height: 270px; width: 100%; }
+    #vehicle-history-drawer {
+      display: none; position: fixed; top: 56px; right: 0; bottom: 0; width: 410px; max-width: 95vw;
+      z-index: 1220; background: #0f172a; color: #f8fafc; border-left: 1px solid #334155;
+      box-shadow: -8px 0 28px rgba(0,0,0,0.5); flex-direction: column;
+    }
+    .vh-header {
+      padding: 13px 15px; border-bottom: 1px solid #1e293b; background: #0b1120;
+    }
+    .vh-title-row {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;
+    }
+    .vh-date-bar {
+      display: flex; gap: 7px; align-items: center; flex-wrap: wrap;
+    }
+    .vh-date-input {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      padding: 5px 8px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    }
+    #vh-body { flex: 1; overflow-y: auto; padding: 12px 14px; }
+    .vh-card {
+      background: #1e293b; border: 1px solid #334155; border-radius: 8px;
+      padding: 9px 11px; margin-bottom: 9px; font-size: 12px;
+    }
+    .vh-card-top {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px;
+    }
+    .vh-route-pill {
+      background: #0284c7; color: #fff; font-weight: 800; font-size: 11px;
+      padding: 2px 7px; border-radius: 5px;
+    }
+    .vh-meta { color: #94a3b8; font-size: 11px; line-height: 1.45; }
   </style>
 </head>
 <body>
@@ -684,6 +1042,26 @@ HTML = """<!DOCTYPE html>
       <div class="chart-wrap"><canvas id="seasonalChart"></canvas></div>
     </div>
   </div>
+</div>
+
+<div id="vehicle-history-drawer">
+  <div class="vh-header">
+    <div class="vh-title-row">
+      <div>
+        <div id="vh-title" style="font-weight:800; font-size:14px; color:#38bdf8;">Vehicle Duty &amp; Trip History</div>
+        <div id="vh-sub" style="font-size:11px; color:#94a3b8;">Select a bus to view today's workings</div>
+      </div>
+      <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="closeVehicleHistory()">✕</span>
+    </div>
+    <div class="vh-date-bar">
+      <button class="btn" onclick="stepVehicleHistoryDate(-1)" title="Previous day">◀ Prev</button>
+      <input type="date" id="vhDatePicker" class="vh-date-input" onchange="loadVehicleHistoryForDate(this.value)" />
+      <button class="btn" onclick="stepVehicleHistoryDate(1)" title="Next day">Next ▶</button>
+      <button class="btn" onclick="setVehicleHistoryToday()">Today</button>
+    </div>
+    <div id="vh-quick-dates" style="margin-top:7px; display:flex; gap:5px; flex-wrap:wrap;"></div>
+  </div>
+  <div id="vh-body"></div>
 </div>
 
 <div id="map"></div>
@@ -1014,13 +1392,19 @@ HTML = """<!DOCTYPE html>
         meta.departureTime ? `<strong>Aimed Dep:</strong> ${meta.departureTime}` : null,
         (heading !== null && heading !== undefined) ? `<strong>Heading:</strong> ${Math.round(heading)}°` : null,
         meta.updatedAt ? `<strong>Last Ping:</strong> ${meta.updatedAt}` : null,
+        `<div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+          <button class="btn" style="background:#0284c7; border-color:#38bdf8; color:#fff; padding:4px 8px; font-size:11px;" onclick="openVehicleHistoryByKey('${getBusKey(bus).replace(/'/g, "\\'")}')">📋 Today's Trips &amp; Past History</button>
+        </div>`,
         `<a href="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat},${lon}" target="_blank" style="color:#0284c7; font-weight:700;">Open Street View at Bus ↗</a>`
       ].filter(Boolean).join("<br>");
 
       const busKey = getBusKey(bus);
       const marker = L.marker([lat, lon], { icon })
         .bindPopup(details)
-        .on("click", () => selectBusForTrail(busKey))
+        .on("click", () => {
+          selectBusForTrail(busKey);
+          openVehicleHistory(bus);
+        })
         .on("popupclose", () => {
           if (selectedBusKey === busKey) clearSelectedTrail();
         })
@@ -1128,6 +1512,142 @@ HTML = """<!DOCTYPE html>
   let hourlyChartInst = null;
   let punctualityChartInst = null;
   let seasonalChartInst = null;
+
+  let activeHistoryBus = null;
+
+  function getTodayIsoDate() {
+    const d = new Date();
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  function closeVehicleHistory() {
+    document.getElementById("vehicle-history-drawer").style.display = "none";
+  }
+
+  function openVehicleHistoryByKey(key) {
+    const bus = cachedBuses.find(b => getBusKey(b) === key);
+    if (bus) openVehicleHistory(bus);
+  }
+
+  function openVehicleHistory(bus) {
+    const v = bus.vehicle || {};
+    const meta = extractTimetableMeta(bus);
+    activeHistoryBus = {
+      key: getBusKey(bus),
+      id: String(v.id || ""),
+      fleet: String(v.name || "Unknown"),
+      reg: String(v.reg || ""),
+      operator: meta.operator || ""
+    };
+    const drawer = document.getElementById("vehicle-history-drawer");
+    drawer.style.display = "flex";
+    const titleLabel = activeHistoryBus.reg && !activeHistoryBus.fleet.includes(activeHistoryBus.reg)
+      ? `${activeHistoryBus.fleet} (${activeHistoryBus.reg})`
+      : activeHistoryBus.fleet;
+    document.getElementById("vh-title").textContent = `${titleLabel} — Trips & Duty Log`;
+    document.getElementById("vh-sub").textContent = activeHistoryBus.operator || "Live Vehicle Workings";
+
+    const picker = document.getElementById("vhDatePicker");
+    if (!picker.value) picker.value = getTodayIsoDate();
+    loadVehicleHistoryForDate(picker.value);
+  }
+
+  function setVehicleHistoryToday() {
+    const today = getTodayIsoDate();
+    document.getElementById("vhDatePicker").value = today;
+    loadVehicleHistoryForDate(today);
+  }
+
+  function stepVehicleHistoryDate(deltaDays) {
+    const picker = document.getElementById("vhDatePicker");
+    const base = picker.value ? new Date(picker.value + "T12:00:00") : new Date();
+    base.setDate(base.getDate() + deltaDays);
+    const yyyy = base.getFullYear();
+    const mm = String(base.getMonth() + 1).padStart(2, "0");
+    const dd = String(base.getDate()).padStart(2, "0");
+    const nextStr = `${yyyy}-${mm}-${dd}`;
+    picker.value = nextStr;
+    loadVehicleHistoryForDate(nextStr);
+  }
+
+  async function loadVehicleHistoryForDate(dateStr) {
+    if (!activeHistoryBus) return;
+    const body = document.getElementById("vh-body");
+    body.innerHTML = `<div style="color:#94a3b8; font-size:12px; padding:10px;">Loading workings for ${dateStr}...</div>`;
+
+    const params = new URLSearchParams({
+      key: activeHistoryBus.key,
+      id: activeHistoryBus.id,
+      fleet: activeHistoryBus.fleet,
+      reg: activeHistoryBus.reg,
+      date: dateStr
+    });
+
+    try {
+      const res = await fetch(`/vehicle-history?${params.toString()}`);
+      const data = await res.json();
+
+      const quickWrap = document.getElementById("vh-quick-dates");
+      const dates = (data.available_dates || []).slice(0, 7);
+      quickWrap.innerHTML = dates.map(dt => {
+        const activeStyle = dt === dateStr ? "background:#0284c7; border-color:#38bdf8; color:#fff;" : "";
+        return `<button class="btn" style="padding:2px 7px; font-size:10px; ${activeStyle}" onclick="document.getElementById('vhDatePicker').value='${dt}'; loadVehicleHistoryForDate('${dt}')">${dt}</button>`;
+      }).join("");
+
+      const localTrips = data.local_trips || [];
+      const remoteTrips = data.remote_trips || [];
+      const trips = localTrips.length > 0 ? localTrips : remoteTrips;
+
+      let html = "";
+      if (data.bustimes_url) {
+        html += `<div style="margin-bottom:10px; display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:11px; color:#94a3b8;">${trips.length} trip(s) recorded on ${dateStr}</span>
+          <a href="${data.bustimes_url}" target="_blank" style="color:#38bdf8; font-size:11px; font-weight:700; text-decoration:none;">Full bustimes.org Log ↗</a>
+        </div>`;
+      } else {
+        html += `<div style="margin-bottom:10px; font-size:11px; color:#94a3b8;">${trips.length} trip(s) recorded on ${dateStr}</div>`;
+      }
+
+      if (trips.length === 0) {
+        html += `<div class="vh-card"><div class="vh-meta">No trips logged in the local database for <strong>${dateStr}</strong> yet. Leave the server running to automatically archive every duty and trip leg across days.</div></div>`;
+      } else {
+        trips.forEach((t, idx) => {
+          let delayBadge = "";
+          if (t.max_delay_sec !== null && t.max_delay_sec !== undefined) {
+            const mins = Math.round((t.max_delay_sec / 60) * 10) / 10;
+            const col = mins > 10 ? "#dc2626" : (mins > 5.9 ? "#ea580c" : (mins < -1 ? "#f59e0b" : "#16a34a"));
+            delayBadge = `<span style="background:${col}; color:#fff; font-size:10px; font-weight:700; padding:1px 6px; border-radius:4px;">Peak ${mins > 0 ? "+" : ""}${mins}m</span>`;
+          }
+          const timeRange = t.last_seen && t.last_seen !== t.first_seen
+            ? `${t.first_seen} → ${t.last_seen}`
+            : (t.aimed_dep || t.first_seen || "Recorded");
+
+          html += `<div class="vh-card">
+            <div class="vh-card-top">
+              <div>
+                <span class="vh-route-pill">${t.line_name}</span>
+                <strong style="margin-left:5px;">${t.destination}</strong>
+              </div>
+              ${delayBadge}
+            </div>
+            <div class="vh-meta">
+              <strong>Observed:</strong> ${timeRange}${t.aimed_dep ? ` • <strong>Aimed Dep:</strong> ${t.aimed_dep}` : ""}<br>
+              ${t.block_ref ? `<strong>Block / Duty:</strong> ${t.block_ref} • ` : ""}
+              ${t.journey_ref ? `<strong>Journey Ref:</strong> ${t.journey_ref} • ` : ""}
+              <span>Source: ${t.source}${t.pings ? ` (${t.pings} pings)` : ""}</span>
+            </div>
+          </div>`;
+        });
+      }
+
+      body.innerHTML = html;
+    } catch (e) {
+      body.innerHTML = `<div class="vh-card"><div class="vh-meta">Unable to load vehicle history for ${dateStr}.</div></div>`;
+    }
+  }
 
   function toggleAnalyticsDrawer() {
     const drawer = document.getElementById("analytics-drawer");
@@ -1285,6 +1805,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(data)
+        elif self.path.startswith("/vehicle-history"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            vkey = (qs.get("key") or [""])[0]
+            vid = (qs.get("id") or [""])[0]
+            fname = (qs.get("fleet") or [""])[0]
+            reg = (qs.get("reg") or [""])[0]
+            sdate = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0]
+            payload = get_vehicle_history_payload(vkey, vid, fname, reg, sdate)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
         elif self.path.startswith("/trail"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             key = (qs.get("key") or [""])[0]
