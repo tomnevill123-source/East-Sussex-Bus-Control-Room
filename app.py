@@ -87,6 +87,26 @@ def init_analytics_db():
             );
             CREATE INDEX IF NOT EXISTS idx_vth_date_veh
                 ON vehicle_trip_history(service_date, vehicle_key);
+
+            CREATE TABLE IF NOT EXISTS control_shift_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                ts REAL NOT NULL,
+                category TEXT NOT NULL,
+                route_or_stop TEXT,
+                note_text TEXT NOT NULL,
+                resolved INTEGER DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS replay_frames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                service_date TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                ts REAL NOT NULL,
+                buses_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_replay_date_ts
+                ON replay_frames(service_date, ts);
         """)
         conn.commit()
         conn.close()
@@ -665,6 +685,10 @@ def record_vehicles_batch(buses):
         record_telemetry_snapshot(buses)
     except Exception:
         pass
+    try:
+        record_replay_frame(buses)
+    except Exception:
+        pass
 
 def background_vehicle_tracker():
     # Continuously track East Sussex / Brighton / Lewes / Hastings / Tunbridge Wells corridor every 15s
@@ -955,6 +979,41 @@ HTML = """<!DOCTYPE html>
     }
     .map-search-item:hover { background: #1e293b; }
     .map-search-sub { font-size: 10px; color: #94a3b8; margin-top: 1px; }
+    .alert-badge-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: #1e293b; border: 1px solid #334155; color: #e2e8f0;
+      padding: 5px 9px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer;
+    }
+    .alert-badge-pill.has-alerts {
+      background: rgba(220, 38, 38, 0.22); border-color: #ef4444; color: #fca5a5;
+    }
+    .side-drawer {
+      display: none; position: fixed; top: 56px; right: 0; bottom: 0; width: 410px; max-width: 95vw;
+      z-index: 1230; background: #0f172a; color: #f8fafc; border-left: 1px solid #334155;
+      box-shadow: -8px 0 28px rgba(0,0,0,0.5); flex-direction: column;
+    }
+    .sd-header {
+      padding: 13px 15px; border-bottom: 1px solid #1e293b; background: #0b1120;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .sd-body { flex: 1; overflow-y: auto; padding: 12px 14px; }
+    .sd-card {
+      background: #1e293b; border: 1px solid #334155; border-radius: 8px;
+      padding: 9px 11px; margin-bottom: 8px; font-size: 12px;
+    }
+    #replay-bar {
+      display: none; position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      z-index: 1200; background: rgba(15, 23, 42, 0.96); color: #f8fafc;
+      border: 1px solid #38bdf8; border-radius: 12px; padding: 10px 14px;
+      width: 540px; max-width: calc(100vw - 24px); box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+    }
+    .alert-chip {
+      display: inline-block; font-size: 10px; font-weight: 800; padding: 1px 6px;
+      border-radius: 4px; margin-right: 4px;
+    }
+    .chip-bunch { background: #7c3aed; color: #fff; }
+    .chip-severe { background: #dc2626; color: #fff; }
+    .chip-early { background: #f59e0b; color: #111; }
   </style>
 </head>
 <body>
@@ -962,9 +1021,15 @@ HTML = """<!DOCTYPE html>
 <div id="toolbar">
   <div class="brand-box" id="brandBox"></div>
   <div class="divider"></div>
+  <select id="quickRouteSelect" class="an-select" style="padding:5px 8px;" onchange="applyQuickRouteFilter(this.value)" title="Quick route filter">
+    <option value="">All Routes</option>
+  </select>
   <input type="text" id="routeFilter" placeholder="Filter route / fleet / block..." oninput="renderFilteredBuses()" />
   <button id="delayToggle" class="btn" onclick="toggleDelayedOnly()">Delayed Only (+5m)</button>
   <button id="fleetBoardBtn" class="btn" onclick="toggleFleetBoard()">Live Fleet Board</button>
+  <button id="alertsBtn" class="alert-badge-pill" onclick="toggleAlertsDrawer()" title="Live bunching, severe delay & corridor hotspot alerts">⚠️ Alerts: 0</button>
+  <button id="shiftLogBtn" class="btn" onclick="toggleShiftLogDrawer()">Shift Log</button>
+  <button id="replayBtn" class="btn" onclick="toggleReplayBar()">Replay</button>
   <div class="divider"></div>
   <button class="btn" onclick="jumpTo(50.7685, 0.2845, 15)">Eastbourne Centre</button>
   <button class="btn" onclick="jumpTo(50.8225, 0.2445, 14)">Polegate / A27</button>
@@ -1083,10 +1148,81 @@ HTML = """<!DOCTYPE html>
       <input type="date" id="vhDatePicker" class="vh-date-input" onchange="loadVehicleHistoryForDate(this.value)" />
       <button class="btn" onclick="stepVehicleHistoryDate(1)" title="Next day">Next ▶</button>
       <button class="btn" onclick="setVehicleHistoryToday()">Today</button>
+      <button class="btn" style="background:#16a34a; border-color:#4ade80; color:#fff;" onclick="exportVehicleHistoryCsv()" title="Download vehicle duties as CSV">CSV</button>
     </div>
     <div id="vh-quick-dates" style="margin-top:7px; display:flex; gap:5px; flex-wrap:wrap;"></div>
   </div>
   <div id="vh-body"></div>
+</div>
+
+<!-- Live Stop Departures & Catchment Drawer -->
+<div id="stop-drawer" class="side-drawer">
+  <div class="sd-header">
+    <div>
+      <div id="sd-stop-title" style="font-weight:800; font-size:14px; color:#38bdf8;">Stop Departures</div>
+      <div id="sd-stop-sub" style="font-size:11px; color:#94a3b8;">Click any NaPTAN stop on the map</div>
+    </div>
+    <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="closeStopDrawer()">✕</span>
+  </div>
+  <div style="padding:9px 14px; border-bottom:1px solid #1e293b; display:flex; gap:6px; flex-wrap:wrap; background:#0f172a;">
+    <button class="btn" style="border-color:#0284c7; color:#38bdf8;" onclick="drawStopCatchment(400)">400m Walk Ring (5m)</button>
+    <button class="btn" style="border-color:#7c3aed; color:#c4b5fd;" onclick="drawStopCatchment(800)">800m Walk Ring (10m)</button>
+    <button class="btn" onclick="clearCatchmentRings()">Clear Rings</button>
+  </div>
+  <div id="sd-stop-body" class="sd-body"></div>
+</div>
+
+<!-- Threshold, Bunching & Corridor Hotspots Drawer -->
+<div id="alerts-drawer" class="side-drawer">
+  <div class="sd-header">
+    <div>
+      <div style="font-weight:800; font-size:14px; color:#f87171;">Live Control Alerts &amp; Delay Hotspots</div>
+      <div id="al-sub" style="font-size:11px; color:#94a3b8;">Bunching (&lt;350m same route/dir), Severe (+10m) &amp; Early (&gt;1m)</div>
+    </div>
+    <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="toggleAlertsDrawer()">✕</span>
+  </div>
+  <div id="alerts-body" class="sd-body"></div>
+</div>
+
+<!-- Persistent SQLite Shift Handover & Incident Log -->
+<div id="shift-drawer" class="side-drawer">
+  <div class="sd-header">
+    <div>
+      <div style="font-weight:800; font-size:14px; color:#38bdf8;">Control Room Shift &amp; Handover Log</div>
+      <div style="font-size:11px; color:#94a3b8;">Saved in SQLite across shifts &amp; restarts</div>
+    </div>
+    <span style="cursor:pointer; color:#94a3b8; font-size:16px;" onclick="toggleShiftLogDrawer()">✕</span>
+  </div>
+  <div style="padding:10px 14px; border-bottom:1px solid #1e293b; background:#0b1120;">
+    <div style="display:flex; gap:6px; margin-bottom:6px;">
+      <select id="shiftCat" class="an-select" style="flex:1;">
+        <option value="Diversion">Diversion / Closure</option>
+        <option value="Delay">Corridor Delay</option>
+        <option value="Rail Replacement">Rail Replacement</option>
+        <option value="Fleet / Driver">Fleet / Duty Note</option>
+        <option value="General">General Handover</option>
+      </select>
+      <input id="shiftRef" class="vh-date-input" style="width:130px;" placeholder="Route / Stop..." />
+    </div>
+    <div style="display:flex; gap:6px;">
+      <input id="shiftText" class="vh-date-input" style="flex:1;" placeholder="Enter operational handover note..." onkeydown="if(event.key==='Enter') submitShiftNote()" />
+      <button class="btn" style="background:#0284c7; border-color:#38bdf8; color:#fff;" onclick="submitShiftNote()">Log</button>
+    </div>
+  </div>
+  <div id="shift-body" class="sd-body"></div>
+</div>
+
+<!-- Snapshot Replay Scrubber Bar -->
+<div id="replay-bar">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+    <strong style="font-size:12px; color:#38bdf8;">⏪ Today's Snapshot Replay Scrubber</strong>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <span id="replayTimeLabel" style="font-size:12px; font-weight:800; color:#fbbf24;">Live Mode</span>
+      <button class="btn" style="padding:2px 7px; font-size:11px;" onclick="exitReplayMode()">Return to Live</button>
+    </div>
+  </div>
+  <input type="range" id="replaySlider" min="0" max="0" value="0" style="width:100%; accent-color:#38bdf8; cursor:pointer;" oninput="scrubReplayFrame(this.value)" />
+  <div id="replayMeta" style="font-size:10px; color:#94a3b8; margin-top:3px;">Loading recorded snapshots...</div>
 </div>
 
 <div id="map"></div>
@@ -1122,11 +1258,12 @@ HTML = """<!DOCTYPE html>
   const trafficFlow = L.tileLayer("/traffic-tile/{z}/{x}/{y}.png", { opacity: 0.8, maxZoom: 19 });
 
   const busLayer = L.layerGroup();
+  const catchmentLayer = L.layerGroup();
   const trailLayer = L.layerGroup();
   const stopLayer = L.layerGroup();
   const roadworksLayer = L.layerGroup();
 
-  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, trailLayer, stopLayer, busLayer, roadworksLayer] });
+  const map = L.map("map", { center: [50.7685, 0.2845], zoom: 15, layers: [osmStandard, catchmentLayer, trailLayer, stopLayer, busLayer, roadworksLayer] });
 
   L.control.layers(
     {
@@ -1224,7 +1361,9 @@ HTML = """<!DOCTYPE html>
       html: `<div style="background:#e11d48; color:#fff; border:2px solid #fff; border-radius:50%; width:22px; height:22px; line-height:18px; text-align:center; font-weight:800; box-shadow:0 2px 6px rgba(0,0,0,0.45);">★</div>`,
       iconSize: [22, 22]
     });
-    const extra = it.atco ? `<br><a href="https://bustimes.org/stops/${it.atco}" target="_blank" style="color:#0284c7; font-weight:700;">Live Stop Departures ↗</a>` : "";
+    const extra = it.atco
+      ? `<br><button class="btn" style="margin-top:5px; background:#0284c7; border-color:#38bdf8; color:#fff; padding:3px 8px; font-size:11px;" onclick="openStopDrawer({atco:'${it.atco}', name:'${it.label.replace(/'/g, "\'")}', lat:${it.lat}, lon:${it.lon}, locality:''})">🚏 Live Stop Departures</button>`
+      : `<br><button class="btn" style="margin-top:5px; padding:3px 8px; font-size:11px;" onclick="drawPointCatchment(${it.lat}, ${it.lon}, 400)">⭕ 400m Walk Ring</button>`;
     L.marker([it.lat, it.lon], { icon: pinIcon })
       .bindPopup(`<strong>${it.label}</strong><br><span style="color:#64748b;">${it.subtitle || ""}</span>${extra}`)
       .addTo(searchPinLayer)
@@ -1532,7 +1671,10 @@ HTML = """<!DOCTYPE html>
       : `<div style="color:#94a3b8; padding:12px; font-size:12px;">No buses match current filter.</div>`;
 
     updateComplianceStats(stats);
-    pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${new Date().toLocaleTimeString()}`;
+    syncQuickRouteDropdown(cachedBuses);
+    computeLiveAlertsAndHotspots(cachedBuses);
+    const modeTag = replayModeActive ? `REPLAY (${replayTimeStr})` : new Date().toLocaleTimeString();
+    pill.textContent = `Showing ${shown} of ${cachedBuses.length} buses • ${modeTag}`;
   }
 
   async function updateBuses() {
@@ -1568,7 +1710,8 @@ HTML = """<!DOCTYPE html>
         else if (isTiming) { pinClass += " timing-point"; pinChar = "T"; }
         const icon = L.divIcon({ className: "", html: `<div class="${pinClass}" title="${st.name}">${pinChar}</div>`, iconSize: [16, 16] });
         L.marker([st.lat, st.lon], { icon })
-          .bindPopup(`<strong>${st.name}${st.indicator ? " (" + st.indicator + ")" : ""}</strong><br>${st.street || st.locality ? `${st.street}${st.street && st.locality ? ", " : ""}${st.locality}<br>` : ""}<strong>ATCO:</strong> ${st.atco}<br><a href="https://bustimes.org/stops/${st.atco}" target="_blank" style="color:#0284c7; font-weight:700;">Live Stop Departures ↗</a>`)
+          .bindPopup(`<strong>${st.name}${st.indicator ? " (" + st.indicator + ")" : ""}</strong><br>${st.street || st.locality ? `${st.street}${st.street && st.locality ? ", " : ""}${st.locality}<br>` : ""}<strong>ATCO:</strong> ${st.atco}<br><button class="btn" style="margin-top:5px; background:#0284c7; border-color:#38bdf8; color:#fff; padding:4px 8px; font-size:11px;" onclick='openStopDrawer(${JSON.stringify({atco: st.atco, name: st.name, indicator: st.indicator, street: st.street, locality: st.locality, lat: st.lat, lon: st.lon})})'>🚏 Open Live Departure Board</button>`)
+          .on("click", () => openStopDrawer(st))
           .addTo(stopLayer);
       });
     } catch (e) {}
@@ -1851,9 +1994,521 @@ HTML = """<!DOCTYPE html>
       document.getElementById("an-meta").textContent = "Unable to load analytics data.";
     }
   }
+
+  function exportVehicleHistoryCsv() {
+    if (!activeHistoryBus) return;
+    const dateStr = document.getElementById("vhDatePicker").value || getTodayIsoDate();
+    const params = new URLSearchParams({
+      key: activeHistoryBus.key,
+      id: activeHistoryBus.id,
+      fleet: activeHistoryBus.fleet,
+      reg: activeHistoryBus.reg,
+      date: dateStr
+    });
+    window.location.href = `/vehicle-history.csv?${params.toString()}`;
+  }
+
+  function applyQuickRouteFilter(val) {
+    document.getElementById("routeFilter").value = val;
+    renderFilteredBuses();
+  }
+
+  function syncQuickRouteDropdown(buses) {
+    const sel = document.getElementById("quickRouteSelect");
+    if (!sel) return;
+    const currentVal = sel.value;
+    const routes = Array.from(new Set(
+      (buses || []).map(b => String(b.service?.line_name || "").trim()).filter(r => r && r !== "?")
+    )).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    const opts = [`<option value="">All Routes (${routes.length})</option>`]
+      .concat(routes.map(r => `<option value="${r}" ${r === currentVal ? "selected" : ""}>Route ${r}</option>`));
+    sel.innerHTML = opts.join("");
+  }
+
+  // --- Stop Departure Board & Catchment Rings ---
+  let activeStopObj = null;
+
+  function haversineMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+
+  function drawPointCatchment(lat, lon, meters) {
+    L.circle([lat, lon], {
+      radius: meters,
+      color: meters <= 400 ? "#0284c7" : "#7c3aed",
+      weight: 2,
+      fillColor: meters <= 400 ? "#38bdf8" : "#a78bfa",
+      fillOpacity: 0.14
+    }).bindTooltip(`${meters}m Walk Catchment (~${Math.round(meters / 80)} min walk)`).addTo(catchmentLayer);
+  }
+
+  function drawStopCatchment(meters) {
+    if (!activeStopObj) return;
+    drawPointCatchment(activeStopObj.lat, activeStopObj.lon, meters);
+  }
+
+  function clearCatchmentRings() {
+    catchmentLayer.clearLayers();
+  }
+
+  function closeStopDrawer() {
+    document.getElementById("stop-drawer").style.display = "none";
+  }
+
+  async function openStopDrawer(st) {
+    activeStopObj = st;
+    const drawer = document.getElementById("stop-drawer");
+    drawer.style.display = "flex";
+    const title = `${st.name || "Bus Stop"}${st.indicator ? " (" + st.indicator + ")" : ""}`;
+    document.getElementById("sd-stop-title").textContent = title;
+    document.getElementById("sd-stop-sub").textContent = `ATCO ${st.atco}${st.locality ? " • " + st.locality : ""}`;
+
+    const body = document.getElementById("sd-stop-body");
+    body.innerHTML = `<div style="color:#94a3b8; font-size:12px; padding:8px;">Loading approaching buses &amp; stop departures...</div>`;
+
+    const nearby = (cachedBuses || [])
+      .filter(b => Array.isArray(b.coordinates) && b.coordinates.length >= 2)
+      .map(b => {
+        const dist = Math.round(haversineMeters(st.lat, st.lon, b.coordinates[1], b.coordinates[0]));
+        return { bus: b, dist };
+      })
+      .filter(x => x.dist <= 1200)
+      .sort((a, b) => a.dist - b.dist);
+
+    let deps = [];
+    try {
+      const res = await fetch(`/stop-departures?atco=${encodeURIComponent(st.atco)}`);
+      const data = await res.json();
+      deps = data.departures || [];
+    } catch (e) {}
+
+    let html = `<div style="margin-bottom:10px; display:flex; justify-content:space-between; align-items:center;">
+      <strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Live Vehicles Within 1.2 km (${nearby.length})</strong>
+      <a href="https://bustimes.org/stops/${st.atco}" target="_blank" style="color:#38bdf8; font-size:11px; font-weight:700; text-decoration:none;">bustimes.org ↗</a>
+    </div>`;
+
+    if (nearby.length === 0) {
+      html += `<div class="sd-card" style="color:#94a3b8;">No tracked buses within 1.2 km right now.</div>`;
+    } else {
+      nearby.forEach(({ bus, dist }) => {
+        const line = bus.service?.line_name || "?";
+        const dest = bus.destination || "Not in service";
+        const dSec = bus.delay;
+        const dTxt = (dSec === null || dSec === undefined) ? "No timetable" : `${Math.round(dSec / 60) > 0 ? "+" : ""}${Math.round(dSec / 60)}m`;
+        html += `<div class="sd-card" style="cursor:pointer;" onclick="map.setView([${bus.coordinates[1]}, ${bus.coordinates[0]}], 16)">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span><span class="vh-route-pill">${line}</span> <strong>${dest}</strong></span>
+            <span style="color:#38bdf8; font-weight:800; font-size:11px;">${dist}m away</span>
+          </div>
+          <div style="color:#94a3b8; font-size:11px; margin-top:3px;">Fleet ${bus.vehicle?.name || "Unknown"} • ${dTxt}</div>
+        </div>`;
+      });
+    }
+
+    html += `<div style="margin:12px 0 8px 0;"><strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Scheduled / Expected Departures (${deps.length})</strong></div>`;
+    if (deps.length === 0) {
+      html += `<div class="sd-card" style="color:#94a3b8;">No live stop-use feed returned for ATCO ${st.atco}. Use the bustimes.org link above for full timetable board.</div>`;
+    } else {
+      deps.forEach(d => {
+        html += `<div class="sd-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span><span class="vh-route-pill">${d.line}</span> <strong>${d.destination}</strong></span>
+            <span style="font-weight:800; color:#4ade80;">${d.expected}</span>
+          </div>
+          <div style="color:#94a3b8; font-size:11px; margin-top:2px;">Aimed: ${d.aimed}${d.operator ? " • " + d.operator : ""}</div>
+        </div>`;
+      });
+    }
+
+    body.innerHTML = html;
+  }
+
+  // --- Threshold, Bunching & Corridor Hotspots ---
+  function toggleAlertsDrawer() {
+    const d = document.getElementById("alerts-drawer");
+    d.style.display = (d.style.display === "flex") ? "none" : "flex";
+  }
+
+  function computeLiveAlertsAndHotspots(buses) {
+    const alerts = [];
+    const routeStats = {};
+    const valid = (buses || []).filter(b => Array.isArray(b.coordinates) && b.coordinates.length >= 2);
+
+    valid.forEach(b => {
+      const line = String(b.service?.line_name || "?").trim();
+      const dest = b.destination || "Unknown";
+      const fleet = b.vehicle?.name || "Unknown";
+      const d = b.delay;
+      if (line && line !== "?") {
+        const rs = routeStats[line] || { line, total: 0, delayed: 0, maxDelayMin: 0, sumDelayMin: 0, timed: 0 };
+        rs.total++;
+        if (d !== null && d !== undefined) {
+          const mins = d / 60;
+          rs.timed++;
+          rs.sumDelayMin += mins;
+          if (mins > rs.maxDelayMin) rs.maxDelayMin = mins;
+          if (d > 359) rs.delayed++;
+        }
+        routeStats[line] = rs;
+      }
+      if (d !== null && d !== undefined) {
+        if (d > 600) {
+          alerts.push({
+            type: "severe",
+            badge: "SEVERE +10m",
+            chipClass: "chip-severe",
+            title: `Route ${line} → ${dest} (+${Math.round(d / 60)} min)`,
+            sub: `Fleet ${fleet} exceeding 10m late threshold`,
+            lat: b.coordinates[1],
+            lon: b.coordinates[0]
+          });
+        } else if (d < -59) {
+          alerts.push({
+            type: "early",
+            badge: "EARLY",
+            chipClass: "chip-early",
+            title: `Route ${line} → ${dest} (${Math.round(Math.abs(d) / 60)} min early)`,
+            sub: `Fleet ${fleet} running ahead of Doc 14 window`,
+            lat: b.coordinates[1],
+            lon: b.coordinates[0]
+          });
+        }
+      }
+    });
+
+    for (let i = 0; i < valid.length; i++) {
+      for (let j = i + 1; j < valid.length; j++) {
+        const a = valid[i], b = valid[j];
+        const la = String(a.service?.line_name || "").trim();
+        const lb = String(b.service?.line_name || "").trim();
+        if (!la || la === "?" || la !== lb) continue;
+        if ((a.destination || "") !== (b.destination || "")) continue;
+        const dist = Math.round(haversineMeters(a.coordinates[1], a.coordinates[0], b.coordinates[1], b.coordinates[0]));
+        if (dist <= 350) {
+          alerts.push({
+            type: "bunch",
+            badge: "BUNCHING",
+            chipClass: "chip-bunch",
+            title: `Route ${la} → ${a.destination || ""} (${dist}m apart)`,
+            sub: `${a.vehicle?.name || "Bus A"} & ${b.vehicle?.name || "Bus B"} bunched`,
+            lat: a.coordinates[1],
+            lon: a.coordinates[0]
+          });
+        }
+      }
+    }
+
+    const btn = document.getElementById("alertsBtn");
+    if (btn) {
+      btn.textContent = `⚠️ Alerts: ${alerts.length}`;
+      btn.classList.toggle("has-alerts", alerts.length > 0);
+    }
+
+    const body = document.getElementById("alerts-body");
+    if (!body) return;
+
+    const hotspots = Object.values(routeStats)
+      .filter(r => r.delayed > 0 || r.maxDelayMin >= 5)
+      .sort((a, b) => b.maxDelayMin - a.maxDelayMin)
+      .slice(0, 6);
+
+    let html = `<div style="margin-bottom:8px;"><strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Active Service Alerts (${alerts.length})</strong></div>`;
+    if (alerts.length === 0) {
+      html += `<div class="sd-card" style="color:#4ade80;">✅ No bunching, early-running, or +10m severe delays detected in view.</div>`;
+    } else {
+      alerts.slice(0, 25).forEach(al => {
+        html += `<div class="sd-card" style="cursor:pointer;" onclick="map.setView([${al.lat}, ${al.lon}], 16)">
+          <div style="margin-bottom:3px;"><span class="alert-chip ${al.chipClass}">${al.badge}</span><strong>${al.title}</strong></div>
+          <div style="color:#94a3b8; font-size:11px;">${al.sub}</div>
+        </div>`;
+      });
+    }
+
+    html += `<div style="margin:12px 0 8px 0;"><strong style="font-size:11px; color:#38bdf8; text-transform:uppercase;">Route Delay Hotspots (${hotspots.length})</strong></div>`;
+    if (hotspots.length === 0) {
+      html += `<div class="sd-card" style="color:#94a3b8;">No delayed route corridors right now.</div>`;
+    } else {
+      hotspots.forEach(h => {
+        const avgM = h.timed ? (h.sumDelayMin / h.timed).toFixed(1) : "0.0";
+        html += `<div class="sd-card" style="cursor:pointer;" onclick="applyQuickRouteFilter('${h.line}')">
+          <div style="display:flex; justify-content:space-between;">
+            <strong>Route ${h.line}</strong>
+            <span style="color:#fb923c; font-weight:800;">Peak +${Math.round(h.maxDelayMin)}m</span>
+          </div>
+          <div style="color:#94a3b8; font-size:11px;">${h.delayed} of ${h.total} buses &gt;5m late • Mean ${avgM}m</div>
+        </div>`;
+      });
+    }
+    body.innerHTML = html;
+  }
+
+  // --- Persistent Shift Handover Log ---
+  function toggleShiftLogDrawer() {
+    const d = document.getElementById("shift-drawer");
+    const open = d.style.display !== "flex";
+    d.style.display = open ? "flex" : "none";
+    if (open) loadShiftNotes();
+  }
+
+  async function loadShiftNotes() {
+    const body = document.getElementById("shift-body");
+    try {
+      const res = await fetch("/shift-notes?action=list");
+      const data = await res.json();
+      const notes = data.notes || [];
+      if (!notes.length) {
+        body.innerHTML = `<div class="sd-card" style="color:#94a3b8;">No shift notes logged yet. Record diversions, closures, or rail replacement updates above.</div>`;
+        return;
+      }
+      body.innerHTML = notes.map(n => `
+        <div class="sd-card" style="opacity:${n.resolved ? "0.55" : "1"};">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+            <span>
+              <span class="vh-route-pill" style="background:${n.resolved ? "#475569" : "#0284c7"};">${n.category}</span>
+              ${n.route_or_stop ? `<strong style="margin-left:5px;">${n.route_or_stop}</strong>` : ""}
+            </span>
+            <span style="font-size:10px; color:#94a3b8;">${n.created_at}</span>
+          </div>
+          <div style="margin-bottom:6px; line-height:1.4;">${n.note_text}</div>
+          <div style="display:flex; gap:6px;">
+            <button class="btn" style="padding:2px 7px; font-size:10px;" onclick="mutateShiftNote('toggle', ${n.id})">${n.resolved ? "Reopen" : "Mark Resolved"}</button>
+            <button class="btn" style="padding:2px 7px; font-size:10px; color:#f87171;" onclick="mutateShiftNote('delete', ${n.id})">Delete</button>
+          </div>
+        </div>
+      `).join("");
+    } catch (e) {
+      body.innerHTML = `<div class="sd-card" style="color:#94a3b8;">Unable to load shift log.</div>`;
+    }
+  }
+
+  async function submitShiftNote() {
+    const cat = document.getElementById("shiftCat").value;
+    const ref = document.getElementById("shiftRef").value;
+    const txt = document.getElementById("shiftText").value;
+    if (!txt.trim()) return;
+    document.getElementById("shiftText").value = "";
+    const params = new URLSearchParams({ action: "add", category: cat, ref, text: txt });
+    await fetch(`/shift-notes?${params.toString()}`);
+    loadShiftNotes();
+  }
+
+  async function mutateShiftNote(action, id) {
+    await fetch(`/shift-notes?action=${action}&id=${id}`);
+    loadShiftNotes();
+  }
+
+  // --- Snapshot Replay Scrubber ---
+  let replayModeActive = false;
+  let replayTimeStr = "";
+  let replayFramesList = [];
+
+  async function toggleReplayBar() {
+    const bar = document.getElementById("replay-bar");
+    const open = bar.style.display !== "block";
+    bar.style.display = open ? "block" : "none";
+    if (open) {
+      try {
+        const res = await fetch(`/replay/frames?date=${getTodayIsoDate()}`);
+        const data = await res.json();
+        replayFramesList = data.frames || [];
+        const slider = document.getElementById("replaySlider");
+        if (replayFramesList.length > 0) {
+          slider.min = 0;
+          slider.max = replayFramesList.length - 1;
+          slider.value = replayFramesList.length - 1;
+          document.getElementById("replayMeta").textContent = `${replayFramesList.length} snapshots archived today (${replayFramesList[0].recorded_at} → ${replayFramesList[replayFramesList.length - 1].recorded_at}). Drag slider to scrub.`;
+        } else {
+          slider.min = 0;
+          slider.max = 0;
+          document.getElementById("replayMeta").textContent = "No replay snapshots recorded yet today — snapshots save automatically every minute.";
+        }
+      } catch (e) {}
+    } else {
+      exitReplayMode();
+    }
+  }
+
+  async function scrubReplayFrame(idx) {
+    const frame = replayFramesList[Number(idx)];
+    if (!frame) return;
+    replayModeActive = true;
+    autoRefreshEnabled = false;
+    document.getElementById("refreshToggle").textContent = "Replay";
+    document.getElementById("refreshToggle").classList.add("active-delay");
+    try {
+      const res = await fetch(`/replay/frame?id=${frame.id}`);
+      const data = await res.json();
+      replayTimeStr = data.recorded_at || frame.recorded_at;
+      document.getElementById("replayTimeLabel").textContent = `Snapshot @ ${replayTimeStr}`;
+      cachedBuses = data.buses || [];
+      renderFilteredBuses();
+    } catch (e) {}
+  }
+
+  function exitReplayMode() {
+    replayModeActive = false;
+    replayTimeStr = "";
+    document.getElementById("replay-bar").style.display = "none";
+    document.getElementById("replayTimeLabel").textContent = "Live Mode";
+    autoRefreshEnabled = true;
+    refreshCountdown = 15;
+    const btn = document.getElementById("refreshToggle");
+    btn.textContent = "Auto: 15s";
+    btn.classList.remove("active-delay");
+    updateBuses();
+  }
 </script>
 </body>
 </html>""".replace("__CUSTOM_LOGO__", CUSTOM_LOGO_DATA_URI)
+
+def record_replay_frame(buses):
+    init_analytics_db()
+    if not isinstance(buses, list) or not buses:
+        return
+    now = datetime.now()
+    service_date = now.strftime("%Y-%m-%d")
+    now_ts = time.time()
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        last = conn.execute(
+            "SELECT ts FROM replay_frames WHERE service_date = ? ORDER BY id DESC LIMIT 1",
+            (service_date,),
+        ).fetchone()
+        if last and (now_ts - float(last["ts"])) < 58:
+            conn.close()
+            return
+        compact = []
+        for b in buses:
+            coords = b.get("coordinates")
+            if not coords or len(coords) < 2:
+                continue
+            v = b.get("vehicle") or {}
+            svc = b.get("service") or {}
+            compact.append({
+                "coordinates": coords,
+                "heading": b.get("heading"),
+                "delay": b.get("delay"),
+                "destination": b.get("destination"),
+                "service": {"line_name": svc.get("line_name")},
+                "vehicle": {"id": v.get("id"), "name": v.get("name"), "reg": v.get("reg")},
+            })
+        conn.execute(
+            "INSERT INTO replay_frames (service_date, recorded_at, ts, buses_json) VALUES (?, ?, ?, ?)",
+            (service_date, now.strftime("%H:%M:%S"), now_ts, json.dumps(compact)),
+        )
+        cutoff = now_ts - (7 * 86400)
+        conn.execute("DELETE FROM replay_frames WHERE ts < ?", (cutoff,))
+        conn.commit()
+        conn.close()
+
+
+def get_replay_frames_for_date(service_date: str):
+    init_analytics_db()
+    if not service_date:
+        service_date = datetime.now().strftime("%Y-%m-%d")
+    conn = get_analytics_conn()
+    rows = conn.execute(
+        "SELECT id, recorded_at, ts FROM replay_frames WHERE service_date = ? ORDER BY ts ASC",
+        (service_date,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_replay_frame_buses(frame_id: int):
+    init_analytics_db()
+    conn = get_analytics_conn()
+    row = conn.execute("SELECT recorded_at, buses_json FROM replay_frames WHERE id = ?", (frame_id,)).fetchone()
+    conn.close()
+    if not row:
+        return {"recorded_at": "", "buses": []}
+    return {"recorded_at": row["recorded_at"], "buses": json.loads(row["buses_json"])}
+
+
+def get_shift_notes():
+    init_analytics_db()
+    conn = get_analytics_conn()
+    rows = conn.execute(
+        "SELECT id, created_at, category, route_or_stop, note_text, resolved FROM control_shift_notes ORDER BY resolved ASC, id DESC LIMIT 100"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_shift_note(category: str, route_or_stop: str, note_text: str):
+    init_analytics_db()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        conn.execute(
+            "INSERT INTO control_shift_notes (created_at, ts, category, route_or_stop, note_text, resolved) VALUES (?, ?, ?, ?, ?, 0)",
+            (now_str, time.time(), category.strip() or "General", route_or_stop.strip(), note_text.strip()),
+        )
+        conn.commit()
+        conn.close()
+
+
+def toggle_shift_note(note_id: int):
+    init_analytics_db()
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        conn.execute("UPDATE control_shift_notes SET resolved = CASE WHEN resolved = 0 THEN 1 ELSE 0 END WHERE id = ?", (note_id,))
+        conn.commit()
+        conn.close()
+
+
+def delete_shift_note(note_id: int):
+    init_analytics_db()
+    with ANALYTICS_DB_LOCK:
+        conn = get_analytics_conn()
+        conn.execute("DELETE FROM control_shift_notes WHERE id = ?", (note_id,))
+        conn.commit()
+        conn.close()
+
+
+def fetch_stop_departures(atco: str):
+    """Fetches live/scheduled departures from bustimes.org JSON API for an ATCO code."""
+    if not atco:
+        return []
+    urls = [
+        f"https://bustimes.org/api/stopuses/?stop={urllib.parse.quote(atco)}&limit=20",
+        f"https://bustimes.org/stops/{urllib.parse.quote(atco)}.json",
+    ]
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "EastSussexControlRoom/1.0", "Accept": "application/json"})
+            raw = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            items = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            if items:
+                deps = []
+                for it in items[:15]:
+                    svc = it.get("service") or {}
+                    line = str(it.get("line_name") or svc.get("line_name") or it.get("route") or "?").strip()
+                    dest = str(it.get("destination") or it.get("headsign") or "Scheduled Service").strip()
+                    aimed = str(it.get("aimed_departure_time") or it.get("departure_time") or it.get("datetime") or "").strip()
+                    expected = str(it.get("expected_departure_time") or it.get("expected") or "").strip()
+                    if "T" in aimed:
+                        aimed = aimed.split("T", 1)[1][:5]
+                    if "T" in expected:
+                        expected = expected.split("T", 1)[1][:5]
+                    deps.append({
+                        "line": line,
+                        "destination": dest,
+                        "aimed": aimed or "--:--",
+                        "expected": expected or aimed or "--:--",
+                        "operator": str(it.get("operator") or svc.get("operator") or "").strip(),
+                    })
+                return deps
+        except Exception:
+            pass
+    return []
+
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -1990,6 +2645,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"results": results[:8]}).encode("utf-8"))
+        elif self.path.startswith("/stop-departures"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            atco = (qs.get("atco") or [""])[0].strip()
+            deps = fetch_stop_departures(atco)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"atco": atco, "departures": deps}).encode("utf-8"))
+        elif self.path.startswith("/vehicle-history.csv"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            vkey = (qs.get("key") or [""])[0]
+            vid = (qs.get("id") or [""])[0]
+            fname = (qs.get("fleet") or [""])[0]
+            reg = (qs.get("reg") or [""])[0]
+            sdate = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0]
+            payload = get_vehicle_history_payload(vkey, vid, fname, reg, sdate)
+            trips = payload["local_trips"] if payload["local_trips"] else payload["remote_trips"]
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["service_date", "fleet_name", "reg", "line_name", "destination", "block_ref", "journey_ref", "aimed_dep", "first_seen", "last_seen", "max_delay_sec", "pings", "source"])
+            for t in trips:
+                w.writerow([
+                    sdate, fname, reg, t.get("line_name", ""), t.get("destination", ""),
+                    t.get("block_ref", ""), t.get("journey_ref", ""), t.get("aimed_dep", ""),
+                    t.get("first_seen", ""), t.get("last_seen", ""), t.get("max_delay_sec", ""),
+                    t.get("pings", ""), t.get("source", "")
+                ])
+            safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in (fname or vkey or "vehicle"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f"attachment; filename={safe_name}_{sdate}_duties.csv")
+            self.end_headers()
+            self.wfile.write(buf.getvalue().encode("utf-8"))
+        elif self.path.startswith("/replay/frames"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            sdate = (qs.get("date") or [datetime.now().strftime("%Y-%m-%d")])[0]
+            frames = get_replay_frames_for_date(sdate)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"service_date": sdate, "frames": frames}).encode("utf-8"))
+        elif self.path.startswith("/replay/frame"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            fid = int((qs.get("id") or ["0"])[0] or 0)
+            frame_data = get_replay_frame_buses(fid)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(frame_data).encode("utf-8"))
+        elif self.path.startswith("/shift-notes"):
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            action = (qs.get("action") or ["list"])[0]
+            if action == "add":
+                cat = (qs.get("category") or ["General"])[0]
+                ref = (qs.get("ref") or [""])[0]
+                txt = (qs.get("text") or [""])[0]
+                if txt.strip():
+                    add_shift_note(cat, ref, txt)
+            elif action == "toggle":
+                nid = int((qs.get("id") or ["0"])[0] or 0)
+                if nid:
+                    toggle_shift_note(nid)
+            elif action == "delete":
+                nid = int((qs.get("id") or ["0"])[0] or 0)
+                if nid:
+                    delete_shift_note(nid)
+            notes = get_shift_notes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"notes": notes}).encode("utf-8"))
         elif self.path.startswith("/vehicle-history"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             vkey = (qs.get("key") or [""])[0]
